@@ -1,0 +1,125 @@
+<!-- 标签页切换按钮 -->
+<div class="tab-buttons flex flex-wrap justify-center gap-2 mb-6">
+    <a href="/stat/index_deal" class="tab-button-link">
+    <button class="tab-button px-5 py-2 bg-green-600 text-white border border-green-600 rounded-md hover:bg-green-700 transition-all duration-300" data-tab="index_deal">index_deal</button>
+    </a>
+    <a href="/stat/stock_deal" class="tab-button-link">
+    <button class="tab-button px-5 py-2 bg-green-600 text-white border border-green-600 rounded-md hover:bg-green-700 transition-all duration-300" data-tab="stock_deal">stock_deal</button>
+    </a>
+    <a href="/stat/tokens" class="tab-button-link">
+    <button class="tab-button px-5 py-2 bg-green-600 text-white border border-green-600 rounded-md hover:bg-green-700 transition-all duration-300" data-tab="tokens">tokens</button>
+    </a>
+</div>
+
+<!-- 标签页内容 -->
+<div id="tab1" class="tab-content block tab-fade-in p-6 border border-gray-300 rounded-md bg-white max-w-5xl mx-auto">
+    <% canvasIds.forEach( name=> { %>
+    <div >
+        <h2 class="text-2xl font-bold text-gray-800 text-center mb-6"><%= name %></h2>
+        <canvas id="<%= name %>" class="chartdiv w-full h-[400px] md:h-[500px] bg-white rounded-lg shadow-sm"></canvas>
+    </div>
+    <% }) %>
+</div>
+
+
+<script src="https://unpkg.com/chart.js"></script>
+<script>
+    // 页面加载完成后初始化事件监听
+    document.addEventListener('DOMContentLoaded', function() {
+        // 获取所有标签按钮
+        const tabButtons = document.querySelectorAll('.tab-button');
+        
+        // 为每个按钮添加点击事件
+        tabButtons.forEach(button => {
+            button.addEventListener('click', function() {
+                const tabName = this.getAttribute('data-tab');
+                openTab(tabName);
+            });
+        });
+    });
+    
+    // 标签页切换功能
+    function openTab(tabName) {
+
+        
+        // 移除所有按钮的活跃状态
+        const tabButtons = document.getElementsByClassName("tab-button");
+        for (let i = 0; i < tabButtons.length; i++) {
+            tabButtons[i].classList.remove("bg-green-600", "text-white", "border-green-600");
+            tabButtons[i].classList.add("bg-gray-200", "text-gray-800", "border-gray-300");
+        }
+
+        
+        // 激活对应的按钮
+        const activeButton = document.querySelector(`[data-tab="${tabName}"]`);
+        activeButton.classList.remove("bg-gray-200", "text-gray-800", "border-gray-300");
+        activeButton.classList.add("bg-green-600", "text-white", "border-green-600");
+    }
+    openTab("<%= title %>")
+    // 在页面加载完成后调用函数来获取数据并绘制图表
+    window.onload = () => {
+        //const functions = ['import', 'import', 'import','import','import','import', 'test_model','test_model','test_model','test_model'];
+        //const actions   = ['import_deal_rate', 'import_num_deal_news', 'import_num_unique_news','import_deal_index_rate','import_rise_rate','import_rise_rate_all', 'modeltest_same_rate','modeltest_num_compile_same','modeltest_num_compile','modeltest_ntokens_diff'];
+        //const canvasIds = ['deal_rate', 'num_deal_news', 'num_unique_news','deal_index_rate','rise_rate','rise_rate_all', 'same_rate','num_compile_same','num_compile','ntokens_diff'];
+        
+        const functions = [
+          <% functions.forEach((func, index) => { %>
+            "<%= func %>"<%= index < functions.length - 1 ? ',' : '' %>
+          <% }) %>
+        ];
+        const actions = [
+          <% actions.forEach((action, index) => { %>
+            "<%= action %>"<%= index < actions.length - 1 ? ',' : '' %>
+          <% }) %>
+        ];
+        const canvasIds = [
+          <% canvasIds.forEach((canvasId, index) => { %>
+            "<%= canvasId %>"<%= index < canvasIds.length - 1 ? ',' : '' %>
+          <% }) %>
+        ];
+
+        // 创建颜色映射对象
+        const colorMap = {};
+        // 遍历每个 action 并获取数据
+        actions.forEach((action, index) => {
+            fetch(`http://47.76.123.95:3000/api/news_stat/${functions[index]}/${action}`)
+                .then(response => response.json())
+                .then(data => {
+                    // 传入当前已有的 colorMap，获取新增的颜色映射
+                    const newColors = processDataForColorMap(data, colorMap, getRandomColor);
+                    // 在外部合并新增的颜色到全局 colorMap
+                    Object.assign(colorMap, newColors);
+                })
+                .catch(error => {
+                    console.error('Error fetching data', error);
+                });
+        });
+        console.log(colorMap)
+
+        // 等待所有颜色映射填充完成后再绘制图表
+        Promise.all(
+            actions.map((action, index) => {
+                const url = `http://47.76.123.95:3000/api/news_stat/${functions[index]}/${action}`;
+                // 发起请求并处理响应体（假设返回 JSON）
+                return fetch(url).then(response => {
+                    if (!response.ok) throw new Error('请求失败');
+                    return response.json(); // 将结果传递给后续
+                });
+            })
+        )
+        .then(results => {
+            // 直接使用之前请求的结果，无需重复 fetch
+            actions.forEach((action, index) => {
+                const data = results[index]; // 复用第一个请求的结果
+                const canvasId = canvasIds[index];
+                // 直接用数据绘制图表，无需再次请求
+                drawChart(data, canvasId, colorMap);
+            });
+        })
+        .catch(error => {
+            console.error('Error fetching data', error);
+        });
+    };
+
+</script>
+<script src="/js/stat_chart.js"></script>

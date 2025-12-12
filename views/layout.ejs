@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title><%= title.charAt(0).toUpperCase() + title.slice(1) %> - Curve Chart</title>
+
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <script src="https://cdn.tailwindcss.com"></script>
+
+    <script src="https://code.jquery.com/jquery-3.7.1.min.js"></script>
+    <style type="text/tailwindcss">
+        @layer utilities {
+            .content-auto {
+                content-visibility: auto;
+            }
+            .tab-fade-in {
+                animation: fadeIn 0.5s;
+            }
+        }
+        
+        @keyframes fadeIn {
+            from { opacity: 0; }
+            to { opacity: 1; }
+        }
+    </style>
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    colors: {
+                        primary: '#3B82F6',
+                        secondary: '#64748B',
+                        accent: '#F97316',
+                        light: '#F8FAFC',
+                        dark: '#1E293B'
+                    },
+                    fontFamily: {
+                        sans: ['Inter', 'system-ui', 'sans-serif'],
+                    },
+                }
+            }
+        }
+    </script>
+</head>
+
+<body class="bg-gray-50">
+    <!-- 顶部导航栏 -->
+    <div class="bg-gray-800 shadow-md mb-6">
+        <div class="container mx-auto">
+            <nav class="flex flex-col md:flex-row">
+                <!-- 根据title参数设置活跃状态 -->
+                <a href="/" class="flex items-center px-4 py-3 transition-colors duration-300 nav-link <%= title === 'news' ? 'bg-green-600 text-white' : 'text-gray-200 hover:bg-gray-700 hover:text-white' %>" data-target="news">
+                    <i class="fas fa-chart-line mr-2"></i> news
+                </a>
+                <a href="/judge" class="flex items-center px-4 py-3 transition-colors duration-300 nav-link <%= title === 'stock' ? 'bg-green-600 text-white' : 'text-gray-200 hover:bg-gray-700 hover:text-white' %>" data-target="stock">
+                    <i class="fas fa-database mr-2"></i> stock_judge
+                </a>
+                <a href="/judge_daily" class="flex items-center px-4 py-3 transition-colors duration-300 nav-link <%= title === 'stock_daily' ? 'bg-green-600 text-white' : 'text-gray-200 hover:bg-gray-700 hover:text-white' %>" data-target="stock_daily">
+                    <i class="fas fa-database mr-2"></i> stock_judge_daily
+                </a>
+                <a href="/sector_judge" class="flex items-center px-4 py-3 transition-colors duration-300 nav-link <%= title === 'sector_judge' ? 'bg-green-600 text-white' : 'text-gray-200 hover:bg-gray-700 hover:text-white' %>" data-target="sector_judge">
+                    <i class="fas fa-cog mr-2"></i> sector_judge
+                </a>
+                <a href="/index_judge" class="flex items-center px-4 py-3 transition-colors duration-300 nav-link <%= title === 'index_judge' ? 'bg-green-600 text-white' : 'text-gray-200 hover:bg-gray-700 hover:text-white' %>" data-target="index_judge">
+                    <i class="fas fa-cog mr-2"></i> index_judge
+                </a>
+                <a href="/big_event" class="flex items-center px-4 py-3 transition-colors duration-300 nav-link <%= title === 'big_event' ? 'bg-green-600 text-white' : 'text-gray-200 hover:bg-gray-700 hover:text-white' %>" data-target="big_event">
+                    <i class="fas fa-info-circle mr-2"></i> big_event
+                </a>
+            </nav>
+        </div>
+    </div>
+
+    <main class="flex-grow pt-5 container mx-auto px-4">
+        <!-- 页面内容将在这里插入 -->
+        <%- body %>
+    </main>
+
+    <script>
+        // 导航链接点击事件
+        $(document).ready(function() {
+            $('.nav-link').click(function() {
+                // 移除所有链接的活跃状态样式
+                $('.nav-link').removeClass('bg-green-600 text-white')
+                              .addClass('text-gray-200 hover:bg-gray-700 hover:text-white');
+                
+                // 为当前点击的链接添加活跃状态样式
+                $(this).removeClass('text-gray-200 hover:bg-gray-700 hover:text-white')
+                       .addClass('bg-green-600 text-white');
+            });
+        });
+    </script>
+
+</body>
+</html>
+    

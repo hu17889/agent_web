@@ -1,0 +1,239 @@
+<!-- 瀑布流文章区 - 单列布局 -->
+
+<div class="masonry-container max-w-3xl mx-auto">
+    <% if (data.diff_with_yesterday!==undefined) { %>
+    <article class="article-card bg-white rounded-xl shadow-md overflow-hidden mb-6 tab-fade-in">
+        <div class="p-6">
+            <div class="flex items-center text-sm text-secondary mb-3">
+                <span><i class="fa fa-calendar-o mr-1"></i> diff_with_yesterday:<%= data.diff_with_yesterday.answer %>问题</span>
+                <span class="ml-4"><i class="fa fa-eye mr-1"></i> </span>
+            </div>
+            <p class="text-gray-600 mb-4 whitespace-pre-line">
+                <%= data.diff_with_yesterday.ana %>
+            </p>
+        </div>
+    </article>
+    <% } %>
+    <% if (data.diff_with_last_week!==undefined) { %>
+    <article class="article-card bg-white rounded-xl shadow-md overflow-hidden mb-6 tab-fade-in">
+        <div class="p-6">
+            <div class="flex items-center text-sm text-secondary mb-3">
+                <span><i class="fa fa-calendar-o mr-1"></i> diff_with_last_week:<%= data.diff_with_last_week.answer %>问题</span>
+                <span class="ml-4"><i class="fa fa-eye mr-1"></i> </span>
+            </div>
+            <p class="text-gray-600 mb-4 whitespace-pre-line">
+                <%= data.diff_with_last_week.ana %>
+            </p>
+        </div>
+    </article>
+    <% } %>
+    <% if (data.diff_with_last!==undefined) { %>
+    <article class="article-card bg-white rounded-xl shadow-md overflow-hidden mb-6 tab-fade-in">
+        <div class="p-6">
+            <div class="flex items-center text-sm text-secondary mb-3">
+                <span><i class="fa fa-calendar-o mr-1"></i> diff_with_last:<%= data.diff_with_last.answer %>问题</span>
+                <span class="ml-4"><i class="fa fa-eye mr-1"></i> </span>
+            </div>
+            <p class="text-gray-600 mb-4 whitespace-pre-line">
+                <%= data.diff_with_last.ana %>
+            </p>
+        </div>
+    </article>
+    <% } %>
+    <% data.ana_process.forEach( (stock,index)=> { %>
+        <!-- 文章1 -->
+        <article class="article-card bg-white rounded-xl shadow-md overflow-hidden mb-6 tab-fade-in">
+            <div class="p-6">
+                <div class="flex items-center text-sm text-secondary mb-3">
+                    <span class="<%= stock.judge==='上涨' ? 'bg-red-100 text-red-800':'bg-green-100 text-green-800' %> px-2 py-1 rounded text-xs mr-3"><%= stock.judge %></span>
+                    <span><i class="fa fa-calendar-o mr-1"></i> <%= stock.score %></span>
+                    <span class="ml-4"><i class="fa fa-eye mr-1"></i> </span>
+                </div>
+                <p class="text-gray-600 mb-4 whitespace-pre-line">
+                    <%= stock.ana %>
+                </p>
+                <p class="text-gray-600 mb-4 whitespace-pre-line">
+                    <%= stock.querystr %>
+                </p>
+            </div>
+        </article>
+        <% 
+            const key=`judge${index+1}_diff`;
+            if (data.diff_anas && data.diff_anas.has(key)) { 
+                const judge = data.diff_anas.get(key)
+        %>
+            <article class="article-card bg-white rounded-xl shadow-md overflow-hidden mb-6 tab-fade-in">
+                <div class="p-6">
+                    <div class="flex items-center text-sm text-secondary mb-3">
+                        <span><i class="fa fa-calendar-o mr-1"></i> <%= key %>:<%= judge.answer %>问题</span>
+                        <span class="ml-4"><i class="fa fa-eye mr-1"></i> </span>
+                    </div>
+                    <p class="text-gray-600 mb-4 whitespace-pre-line">
+                        <%= judge.ana %>
+                    </p>
+                </div>
+            </article>
+        <% } %>
+    <% }) %>
+
+    <!-- 文章2 -->
+    <article class="article-card bg-white rounded-xl shadow-md overflow-hidden mb-6 tab-fade-in">
+        <div class="p-6">
+            <div class="flex items-center text-sm text-secondary mb-3">
+                <span class="bg-green-100 text-green-800 px-2 py-1 rounded text-xs mr-3">思考</span>
+                <span><i class="fa fa-calendar-o mr-1"></i> 2023-05-28</span>
+                <span class="ml-4"><i class="fa fa-eye mr-1"></i> 856</span>
+            </div>
+            <h2 class="text-xl font-bold mb-3 hover:text-primary transition-colors">
+                <a href="#">慢生活：在快节奏世界中的生存之道</a>
+            </h2>
+            <p class="text-gray-600 mb-4 line-clamp-4">
+                在这个信息爆炸的时代，我们似乎永远在赶时间。每天被各种通知、任务和截止日期追赶，很少有机会停下来喘口气。然而，慢生活的理念正在悄然兴起，越来越多的人开始反思这种快节奏的生活方式是否真的适合自己...
+            </p>
+            <div class="flex justify-between items-center">
+                <div class="flex items-center">
+                    <img src="https://picsum.photos/100/100?random=102" alt="作者头像" class="w-10 h-10 rounded-full object-cover">
+                    <span class="ml-2 font-medium">张华</span>
+                </div>
+                <a href="#" class="text-primary hover:text-blue-700 font-medium flex items-center">
+                    阅读更多 <i class="fa fa-long-arrow-right ml-1"></i>
+                </a>
+            </div>
+        </div>
+    </article>
+
+    <!-- 文章3 -->
+    <article class="article-card bg-white rounded-xl shadow-md overflow-hidden mb-6 tab-fade-in">
+        <img src="https://picsum.photos/800/450?random=2" alt="美食照片" class="w-full h-64 object-cover">
+        <div class="p-6">
+            <div class="flex items-center text-sm text-secondary mb-3">
+                <span class="bg-red-100 text-red-800 px-2 py-1 rounded text-xs mr-3">美食</span>
+                <span><i class="fa fa-calendar-o mr-1"></i> 2023-06-10</span>
+                <span class="ml-4"><i class="fa fa-eye mr-1"></i> 2.1k</span>
+            </div>
+            <h2 class="text-xl font-bold mb-3 hover:text-primary transition-colors">
+                <a href="#">探寻意大利小镇的隐藏美食</a>
+            </h2>
+            <p class="text-gray-600 mb-4 line-clamp-3">
+                意大利不仅有披萨和意面，每个小镇都有自己独特的美食传统。在托斯卡纳的乡村，我品尝到了用当地松露制作的手工意面，那种浓郁的香气至今难忘。而在西西里岛，新鲜的海鲜配上当地特产的柠檬，简单却美味无比...
+            </p>
+            <div class="flex justify-between items-center">
+                <div class="flex items-center">
+                    <img src="https://picsum.photos/100/100?random=103" alt="作者头像" class="w-10 h-10 rounded-full object-cover">
+                    <span class="ml-2 font-medium">王芳</span>
+                </div>
+                <a href="#" class="text-primary hover:text-blue-700 font-medium flex items-center">
+                    阅读更多 <i class="fa fa-long-arrow-right ml-1"></i>
+                </a>
+            </div>
+        </div>
+    </article>
+
+    <!-- 文章4 -->
+    <article class="article-card bg-white rounded-xl shadow-md overflow-hidden mb-6 tab-fade-in">
+        <img src="https://picsum.photos/800/450?random=3" alt="编程工作照片" class="w-full h-64 object-cover">
+        <div class="p-6">
+            <div class="flex items-center text-sm text-secondary mb-3">
+                <span class="bg-purple-100 text-purple-800 px-2 py-1 rounded text-xs mr-3">技术</span>
+                <span><i class="fa fa-calendar-o mr-1"></i> 2023-06-02</span>
+                <span class="ml-4"><i class="fa fa-eye mr-1"></i> 3.5k</span>
+            </div>
+            <h2 class="text-xl font-bold mb-3 hover:text-primary transition-colors">
+                <a href="#">现代前端框架对比：React、Vue与Angular</a>
+            </h2>
+            <p class="text-gray-600 mb-4 line-clamp-3">
+                随着前端技术的快速发展，各种框架层出不穷。React、Vue和Angular作为目前最流行的三大框架，各有其优缺点和适用场景。本文将从性能、学习曲线、生态系统等多个维度对它们进行对比分析，帮助开发者做出更合适的技术选型...
+            </p>
+            <div class="flex justify-between items-center">
+                <div class="flex items-center">
+                    <img src="https://picsum.photos/100/100?random=104" alt="作者头像" class="w-10 h-10 rounded-full object-cover">
+                    <span class="ml-2 font-medium">刘强</span>
+                </div>
+                <a href="#" class="text-primary hover:text-blue-700 font-medium flex items-center">
+                    阅读更多 <i class="fa fa-long-arrow-right ml-1"></i>
+                </a>
+            </div>
+        </div>
+    </article>
+
+    <!-- 文章5 -->
+    <article class="article-card bg-white rounded-xl shadow-md overflow-hidden mb-6 tab-fade-in">
+        <div class="p-6">
+            <div class="flex items-center text-sm text-secondary mb-3">
+                <span class="bg-yellow-100 text-yellow-800 px-2 py-1 rounded text-xs mr-3">阅读</span>
+                <span><i class="fa fa-calendar-o mr-1"></i> 2023-05-20</span>
+                <span class="ml-4"><i class="fa fa-eye mr-1"></i> 1.7k</span>
+            </div>
+            <h2 class="text-xl font-bold mb-3 hover:text-primary transition-colors">
+                <a href="#">年度书单：改变我思考方式的五本书</a>
+            </h2>
+            <p class="text-gray-600 mb-4 line-clamp-4">
+                阅读是拓展认知边界最有效的方式之一。过去一年，我读了大约50本书，其中有五本给我带来了深刻的影响，彻底改变了我的思考方式。从心理学到哲学，从 fiction 到 non-fiction，这些书从不同角度帮助我理解世界和自我...
+            </p>
+            <div class="flex justify-between items-center">
+                <div class="flex items-center">
+                    <img src="https://picsum.photos/100/100?random=105" alt="作者头像" class="w-10 h-10 rounded-full object-cover">
+                    <span class="ml-2 font-medium">赵敏</span>
+                </div>
+                <a href="#" class="text-primary hover:text-blue-700 font-medium flex items-center">
+                    阅读更多 <i class="fa fa-long-arrow-right ml-1"></i>
+                </a>
+            </div>
+        </div>
+    </article>
+
+    <!-- 文章6 -->
+    <article class="article-card bg-white rounded-xl shadow-md overflow-hidden mb-6 tab-fade-in">
+        <img src="https://picsum.photos/800/450?random=4" alt="城市生活照片" class="w-full h-64 object-cover">
+        <div class="p-6">
+            <div class="flex items-center text-sm text-secondary mb-3">
+                <span class="bg-indigo-100 text-indigo-800 px-2 py-1 rounded text-xs mr-3">生活</span>
+                <span><i class="fa fa-calendar-o mr-1"></i> 2023-05-12</span>
+                <span class="ml-4"><i class="fa fa-eye mr-1"></i> 987</span>
+            </div>
+            <h2 class="text-xl font-bold mb-3 hover:text-primary transition-colors">
+                <a href="#">城市中的小确幸：发现日常生活的美好</a>
+            </h2>
+            <p class="text-gray-600 mb-4 line-clamp-3">
+                很多人抱怨城市生活的快节奏和压力，却忽略了其中的小美好。清晨街角咖啡馆的香气，傍晚公园长椅上的夕阳，雨后街道的反光，这些看似平凡的瞬间其实都蕴含着生活的诗意。学会在喧嚣中寻找宁静，在平凡中发现惊喜，是城市生活的必修课...
+            </p>
+            <div class="flex justify-between items-center">
+                <div class="flex items-center">
+                    <img src="https://picsum.photos/100/100?random=106" alt="作者头像" class="w-10 h-10 rounded-full object-cover">
+                    <span class="ml-2 font-medium">陈杰</span>
+                </div>
+                <a href="#" class="text-primary hover:text-blue-700 font-medium flex items-center">
+                    阅读更多 <i class="fa fa-long-arrow-right ml-1"></i>
+                </a>
+            </div>
+        </div>
+    </article>
+</div>
+
+
+<script>
+
+
+
+    // 实现滚动时的渐入效果
+    const observerOptions = {
+        root: null,
+        rootMargin: '0px',
+        threshold: 0.1
+    };
+
+    const observer = new IntersectionObserver((entries) => {
+        entries.forEach(entry => {
+            if (entry.isIntersecting) {
+                entry.target.classList.add('tab-fade-in');
+                observer.unobserve(entry.target);
+            }
+        });
+    }, observerOptions);
+
+    // 观察所有文章元素
+    document.querySelectorAll('article').forEach(article => {
+        article.classList.remove('tab-fade-in');
+        observer.observe(article);
+    });
+</script>

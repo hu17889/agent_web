@@ -1,0 +1,274 @@
+<div class="mb-8">
+    <h2 class="text-xl md:text-2xl font-semibold text-gray-800 mb-4">数据表格展示</h2>
+    <p class="text-gray-500 mb-6">点击下方按钮切换不同数据表格，支持排序和分页功能</p>
+    
+    <!-- 切换按钮组 -->
+    <div class="flex flex-wrap gap-4 mb-8">
+        <button id="indexBtn" class="btn-active inline-flex items-center justify-center border rounded-lg px-6 py-3 transition-all duration-300">
+            <i class="fa fa-cubes mr-2"></i>Index
+        </button>
+        <button id="stockOuterMonthBtn" class="btn-inactive inline-flex items-center justify-center border rounded-lg px-6 py-3 transition-all duration-300">
+            <i class="fa fa-users mr-2"></i>Stock(一个月外)
+        </button>
+    </div>
+    
+    <div class="bg-white rounded-xl p-4 md:p-6 table-shadow">
+        <div>
+            <h2 class="text-2xl font-bold text-gray-800 text-center mb-6"></h2>
+            <canvas id="realtimeChart" class="chartdiv w-full h-[400px] md:h-[500px] bg-white rounded-lg shadow-sm"></canvas>
+        </div>
+    </div>
+    <!-- 表格容器 - 添加了滚动容器 -->
+    <div class="bg-white rounded-xl p-4 md:p-6 table-shadow">
+        <div>
+            <h2 class="text-2xl font-bold text-gray-800 text-center mb-6"></h2>
+            <canvas id="compareChart" class="chartdiv w-full h-[400px] md:h-[500px] bg-white rounded-lg shadow-sm"></canvas>
+        </div>
+    </div>
+    <div class="bg-white rounded-xl p-4 md:p-6 table-shadow">
+        <!-- 加载指示器 -->
+        <div id="loadingIndicator" class="py-16 flex justify-center items-center">
+            <div class="animate-spin rounded-full h-12 w-12 border-t-2 border-b-2 border-primary"></div>
+        </div>
+        
+        <!-- 新增：表格滚动容器 -->
+        <div class="overflow-x-auto -mx-4 md:-mx-6" style="padding: 0 4px md:padding: 0 6px;">
+            <table id="dataTable" class="w-full display hidden min-w-full">
+                <thead>
+                    <tr class="bg-gray-50 border-b">
+                        <!-- 表头将由JavaScript动态生成 -->
+                    </tr>
+                </thead>
+                <tbody>
+                    <!-- 表格内容将由JavaScript动态生成 -->
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+
+<link rel="stylesheet" href="/css/judge.css">
+
+<!-- DataTables JS -->
+<script src="https://cdn.datatables.net/2.3.4/js/dataTables.min.js"></script>
+<link rel="stylesheet" href="https://cdn.datatables.net/2.3.4/css/dataTables.dataTables.min.css">
+
+<script src="https://unpkg.com/chart.js"></script>
+<script src="/js/stat_chart.js"></script>
+
+<script>
+    let dataTable; // 保存DataTable实例
+    
+    // 页面加载完成后初始化
+    $(document).ready(function() {
+        // 默认加载产品数据
+        loadData('index');
+        
+        // 产品按钮点击事件
+        $('#indexBtn').click(function() {
+            // 更改按钮样式
+            $(this).removeClass('btn-inactive').addClass('btn-active');
+            $('#stockOuterMonthBtn').removeClass('btn-active').addClass('btn-inactive');
+            
+            // 加载产品数据
+            loadData('index');
+        });
+        
+        // 用户按钮点击事件
+        $('#stockOuterMonthBtn').click(function() {
+            // 更改按钮样式
+            $(this).removeClass('btn-inactive').addClass('btn-active');
+            $('#indexBtn').removeClass('btn-active').addClass('btn-inactive');
+            
+            // 加载用户数据
+            loadData('stockOuterMonth');
+        });
+
+        // 创建颜色映射对象
+        const colorMap = {};
+        const data = <%- JSON.stringify(chartData) %>;
+        const newColors = processDataForColorMap(data, colorMap, getRandomColor);
+        Object.assign(colorMap, newColors);
+        drawChart(data, "compareChart", colorMap);
+
+        const realtimeColorMap = {};
+        const realtimeData = <%- JSON.stringify(realtimeChartData) %>;
+        const realtimeColors = processDataForColorMap(realtimeData, realtimeColorMap, getRandomColor);
+        Object.assign(realtimeColorMap, realtimeColors);
+        drawChart(realtimeData, "realtimeChart", realtimeColorMap);
+    });
+    
+    // 从API加载数据并初始化表格
+    function loadData(type) {
+        // 显示加载指示器，隐藏表格
+        $('#loadingIndicator').show();
+        $('#dataTable').hide();
+        
+        // 销毁已存在的DataTable实例
+        if (dataTable) {
+            dataTable.destroy();
+        }
+        
+        // 根据类型获取对应的数据
+        let url;
+        if (type === 'index') {
+            url="/api/index_judge"
+        } else if (type === 'stockOuterMonth') {
+            url="/api/stock_judge/outer_month" // 假设的URL
+        }
+        
+        // 发送API请求
+        fetch(url)
+            .then(response => response.json())
+            .then(data => {
+                if (data.length > 0) {
+                    // 生成表头
+                    generateTableHeader(data[0], type);
+                    
+                    // 填充表格数据
+                    populateTableData(data, type);
+                    
+                    // 初始化DataTable
+                    initDataTable();
+                    
+                    // 隐藏加载指示器，显示表格
+                    $('#loadingIndicator').hide();
+                    $('#dataTable').show();
+                }
+            })
+            .catch(error => {
+                console.error('获取数据失败:', error);
+                $('#loadingIndicator').html('<p class="text-red-500">加载数据失败，请重试</p>');
+            });
+    }
+    
+    // 生成表头
+    function generateTableHeader(firstItem, type) {
+        const thead = $('#dataTable thead tr');
+        thead.empty();
+        
+        // 根据数据类型生成对应的表头
+        if (type === 'index' || type === 'stockOuterMonth') {
+            const headers = ['date', 'is_pre', 'name', 'judge', 'score', 'd0','r0','d1','p1','result', 'dn', 'rn', 'price_process', 'ana_process'];
+            headers.forEach(header => {
+                thead.append(`<th class="px-4 py-3 text-left text-sm font-semibold text-gray-600">${header}</th>`);
+            });
+        } else if (type === 'users') {
+            const headers = ['ID', '用户名', '邮箱', '注册日期', '状态', '角色'];
+            headers.forEach(header => {
+                thead.append(`<th class="px-4 py-3 text-left text-sm font-semibold text-gray-600">${header}</th>`);
+            });
+        }
+    }
+    
+    // 填充表格数据
+    function populateTableData(data, type) {
+        const tbody = $('#dataTable tbody');
+        tbody.empty();
+        
+        // 根据数据类型填充对应的表格内容
+        data.forEach(item => {
+            const row = $('<tr class="border-b hover:bg-gray-50 transition-colors"></tr>');
+            
+            if (type === 'index' || type === 'stockOuterMonth') {
+                // 判断是否需要将rate_n显示为红色
+                let rateClass = '';
+                // 确保rate_n是数字类型
+                const rateValue = parseFloat(item.rate_n);
+                
+                // 检查条件：last_judge是上涨且rate_n>0，或者last_judge是下跌且rate_n<0
+                if ((item.last_judge === '上涨' && rateValue < 0) || 
+                    (item.last_judge === '下跌' && rateValue > 0)) {
+                    rateClass = 'text-red-600 font-medium';
+                }
+
+                let rateClass1 = '';
+                // 确保rate_n是数字类型
+                const rateValue1 = parseFloat(item.rate_1);
+                
+                // 检查条件：last_judge是上涨且rate_n>0，或者last_judge是下跌且rate_n<0
+                if ((item.last_judge === '上涨' && rateValue1 < 0) || 
+                    (item.last_judge === '下跌' && rateValue1 > 0)) {
+                    rateClass1 = 'text-red-600 font-medium';
+                }
+
+                row.append(`
+                    <td class="px-4 py-3 text-sm text-gray-700">${item.datestr}</td>
+                    <td class="px-4 py-3 text-sm text-gray-700">${item.is_pre_market}</td>
+                    <td class="px-4 py-3 text-sm text-gray-700">
+                      <a href="https://www.futunn.com/stock/800000-HK?chain_id=0_A1bUyLPMteLD.1kct15l&global_content=%7B%22promote_id%22%3A13766,%22sub_promote_id%22%3A2,%22f%22%3A%22nn%2Fquote%2Fhk%22%7D" target="_blank" class="text-blue-600 hover:text-blue-800 hover:underline transition-colors">
+                        ${item.stock}
+                      </a>
+                    </td>
+                    <td class="px-4 py-3 text-sm text-gray-700">${item.last_judge}</td>
+                    <td class="px-4 py-3 text-sm text-gray-700">${item.last_score}</td>
+                    <td class="px-4 py-3 text-sm text-gray-700">${item.date0}</td>
+                    <td class="px-4 py-3 text-sm text-gray-700">${item.price0}</td>
+                    <td class="px-4 py-3 text-sm text-gray-700">${item.price_1}</td>
+                    <td class="px-4 py-3 text-sm text-gray-700 ${rateClass1}">${item.rate_1}</td>
+                    <td class="px-4 py-3 text-sm text-gray-700">${item.target_show_str}</td>
+                    <td class="px-4 py-3 text-sm text-gray-700">${item.date_n}</td>
+                    <td class="px-4 py-3 text-sm text-gray-700 ${rateClass}">${item.rate_n}</td>
+                    <td class="px-4 py-3 text-sm text-gray-700">${item.price_process}</td>
+                    <td class="px-4 py-3 text-sm text-gray-700">
+                        <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-yellow-100 text-yellow-800">
+                            ${item.ana_process_str}
+                            <a href="/stock_ana_process?stock_id=恒生指数&date=${item.date}&is_pre_market=${item.is_pre_market}&type=index" class="ml-4 text-yellow-500 hover:text-yellow-600 transition-colors">
+                                <i class="fa fa-star ml-1"></i>
+                            </a>
+                        </span>
+                    </td>
+                `);
+            } else if (type === 'users') {
+                row.append(`
+                    <td class="px-4 py-3 text-sm text-gray-700">${item.id}</td>
+                    <td class="px-4 py-3 text-sm text-gray-700">${item.name}</td>
+                    <td class="px-4 py-3 text-sm text-gray-700">${item.email}</td>
+                    <td class="px-4 py-3 text-sm text-gray-700">${item.registerDate}</td>
+                    <td class="px-4 py-3 text-sm">
+                        <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${item.status === '活跃' ? 'status-active' : 'status-inactive'}">
+                            ${item.status}
+                        </span>
+                    </td>
+                    <td class="px-4 py-3 text-sm text-gray-700">${item.role}</td>
+                `);
+            }
+            
+            tbody.append(row);
+
+        });
+
+    }
+    
+    // 初始化DataTable
+    function initDataTable() {
+        dataTable = $('#dataTable').DataTable({
+            // 分页配置
+            paging: true,
+            lengthMenu: [10, 25, 50, 100],
+            pageLength: 50,
+            autoWidth: false,
+
+            
+            // 排序配置
+            ordering: true,
+            order: [[0, 'desc']], // 默认按ID升序排序
+            
+            // 搜索配置
+            searching: true,
+            
+            // 信息显示
+            info: true,
+            
+            // 布局定制
+            dom: '<"flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 mb-4"lfr>t<"flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 mt-4"ip>',
+            
+            // 为表格添加动画效果
+            drawCallback: function() {
+                $(this.api().table().container())
+                    .find('tr')
+                    .css('transition', 'background-color 0.2s ease-in-out');
+            }
+        });
+    }
+</script>

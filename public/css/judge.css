@@ -1,0 +1,20 @@
+@layer utilities {
+    .content-auto {
+        content-visibility: auto;
+    }
+    .table-shadow {
+        box-shadow: 0 4px 20px rgba(0, 0, 0, 0.05);
+    }
+    .status-active {
+        @apply bg-green-100 text-green-800;
+    }
+    .status-inactive {
+        @apply bg-gray-100 text-gray-800;
+    }
+    .btn-active {
+        @apply bg-primary text-white border-primary;
+    }
+    .btn-inactive {
+        @apply bg-white text-gray-700 border-gray-300 hover:bg-gray-50;
+    }
+}

@@ -1,0 +1,129 @@
+<!-- 标签页切换按钮 -->
+<div class="tab-buttons flex flex-wrap justify-center gap-2 mb-6">
+    <a href="/judge" class="tab-button-link">
+    <button class="tab-button px-5 py-2 bg-green-600 text-white border border-green-600 rounded-md hover:bg-green-700 transition-all duration-300" data-tab="stock_list">stock_list</button>
+    </a>
+    <a href="/judge/stat_chart/all" class="tab-button-link">
+    <button class="tab-button px-5 py-2 bg-green-600 text-white border border-green-600 rounded-md hover:bg-green-700 transition-all duration-300" data-tab="stat_chart_all">stat_chart_all</button>
+    </a>
+    <a href="/judge/stat_chart/index" class="tab-button-link">
+    <button class="tab-button px-5 py-2 bg-green-600 text-white border border-green-600 rounded-md hover:bg-green-700 transition-all duration-300" data-tab="stat_chart_index">stat_chart_index</button>
+    </a>
+    <a href="/judge/stat_chart/stock" class="tab-button-link">
+    <button class="tab-button px-5 py-2 bg-green-600 text-white border border-green-600 rounded-md hover:bg-green-700 transition-all duration-300" data-tab="stat_chart_stock">stat_chart_stock</button>
+    </a>
+    <a href="/judge/stat_chart/hour" class="tab-button-link">
+    <button class="tab-button px-5 py-2 bg-green-600 text-white border border-green-600 rounded-md hover:bg-green-700 transition-all duration-300" data-tab="stat_chart_hour">stat_chart_hour</button>
+    </a>
+</div>
+
+<!-- 标签页内容 -->
+<div id="tab1" class="tab-content block tab-fade-in p-6 border border-gray-300 rounded-md bg-white max-w-5xl mx-auto">
+    <% canvas_ids.forEach( name=> { %>
+    <div>
+        <h2 class="text-2xl font-bold text-gray-800 text-center mb-6"><%= name %></h2>
+        <canvas id="<%= name %>" class="chartdiv w-full h-[400px] md:h-[500px] bg-white rounded-lg shadow-sm"></canvas>
+    </div>
+    <% }) %>
+</div>
+
+
+<script src="https://unpkg.com/chart.js"></script>
+<script>
+    // 页面加载完成后初始化事件监听
+    document.addEventListener('DOMContentLoaded', function() {
+        // 获取所有标签按钮
+        const tabButtons = document.querySelectorAll('.tab-button');
+        
+        // 为每个按钮添加点击事件
+        tabButtons.forEach(button => {
+            button.addEventListener('click', function() {
+                const tabName = this.getAttribute('data-tab');
+                openTab(tabName);
+            });
+        });
+    });
+    
+    // 标签页切换功能
+    function openTab(tabName) {
+
+        
+        // 移除所有按钮的活跃状态
+        const tabButtons = document.getElementsByClassName("tab-button");
+        for (let i = 0; i < tabButtons.length; i++) {
+            tabButtons[i].classList.remove("bg-green-600", "text-white", "border-green-600");
+            tabButtons[i].classList.add("bg-gray-200", "text-gray-800", "border-gray-300");
+        }
+
+        
+        // 激活对应的按钮
+        const activeButton = document.querySelector(`[data-tab="${tabName}"]`);
+        activeButton.classList.remove("bg-gray-200", "text-gray-800", "border-gray-300");
+        activeButton.classList.add("bg-green-600", "text-white", "border-green-600");
+    }
+    openTab("<%= tag_name %>")
+
+    // 在页面加载完成后调用函数来获取数据并绘制图表
+    window.onload = () => {
+
+        const sources = [
+          <% sources.forEach((action, index) => { %>
+            "<%= action %>"<%= index < sources.length - 1 ? ',' : '' %>
+          <% }) %>
+        ];
+        const actions = [
+          <% actions.forEach((action, index) => { %>
+            "<%= action %>"<%= index < actions.length - 1 ? ',' : '' %>
+          <% }) %>
+        ];
+        const canvasIds = [
+          <% canvas_ids.forEach((action, index) => { %>
+            "<%= action %>"<%= index < canvas_ids.length - 1 ? ',' : '' %>
+          <% }) %>
+        ];
+
+        // 创建颜色映射对象
+        const colorMap = {};
+        // 遍历每个 action 并获取数据
+        actions.forEach((action, index) => {
+            fetch(`http://47.76.123.95:3000/api/judge_stat/${action}/${sources[index]}`)
+                .then(response => response.json())
+                .then(data => {
+                    // 传入当前已有的 colorMap，获取新增的颜色映射
+                    const newColors = processDataForColorMap(data, colorMap, getRandomColor);
+                    // 在外部合并新增的颜色到全局 colorMap
+                    Object.assign(colorMap, newColors);
+                })
+                .catch(error => {
+                    console.error('Error fetching data', error);
+                });
+        });
+        console.log(colorMap)
+
+        // 等待所有颜色映射填充完成后再绘制图表
+        Promise.all(
+            actions.map((action, index) => {
+                const url = `http://47.76.123.95:3000/api/judge_stat/${action}/${sources[index]}`;
+                // 发起请求并处理响应体（假设返回 JSON）
+                return fetch(url).then(response => {
+                    if (!response.ok) throw new Error('请求失败');
+                    return response.json(); // 将结果传递给后续
+                });
+            })
+        )
+        .then(results => {
+            // 直接使用之前请求的结果，无需重复 fetch
+            actions.forEach((action, index) => {
+                const data = results[index]; // 复用第一个请求的结果
+                const canvasId = canvasIds[index];
+                // 直接用数据绘制图表，无需再次请求
+                drawChart(data, canvasId, colorMap);
+            });
+        })
+        .catch(error => {
+            console.error('Error fetching data', error);
+        });
+    };
+
+</script>
+<script src="/js/stat_chart.js"></script>
