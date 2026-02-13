@@ -3,6 +3,7 @@ const moment = require('moment');
 const router = express.Router();
 
 const IndexJudgeController = require('../controllers/index_judge_controller');
+const AgentController = require('../controllers/agent/agent_controller');
 
 const StockJudgeModel = require('../models/stock/stock_judge');
 const StockJudgeDailyModel = require('../models/stock/stock_judge_daily');
@@ -19,7 +20,12 @@ const SectorJudgeModel = require('../models/stock/sector_judge');
 // 主页路由
 router.get('/', async (req, res, next) => {
   try {
-    res.redirect('/stat/index_deal');
+    const htmlPath = path.join(__dirname, '../public/index.html');
+    res.sendFile(htmlPath, (err) => {
+      if (err) {
+        res.status(404).send('页面不存在');
+      }
+    });
   } catch (err) {
     next(err);
   }
@@ -226,5 +232,11 @@ router.get('/stock_ana_process', async (req, res, next) => {
     next(err);
   }
 });
+
+
+// GET /chat：渲染表单页面
+router.get('/chat', AgentController.getChat);
+// POST /chat：处理表单提交
+router.post('/chat', AgentController.postChat);
 
 module.exports = router;

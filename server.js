@@ -13,11 +13,16 @@ const config = require('./config/config');
 const indexRouter = require('./routers/index');
 const apiRouter = require('./routers/api');
 const agentApiRouter = require('./routers/agent_api');
+const agentRouter = require('./routers/agent');
 
 
 // 创建Express应用实例
 const app = express();
-const PORT = 3000;
+//const PORT = 3000;
+// 1. 获取环境变量 NODE_ENV（未设置时默认线上环境）
+const NODE_ENV = process.env.NODE_ENV || 'production';
+// 2. 线上环境(production)用3000，测试环境(test)用3001
+const PORT = NODE_ENV === 'production' ? 3000 : 3001;
 
 
 // 初始化Config（仅需调用一次，建议在入口文件最开始）
@@ -40,8 +45,6 @@ app.use(morgan('combined', { stream: accessLogStream })); // 写入文件
 app.use(morgan('dev')); // 控制台输出（简化格式）
 
 
-
-
 // 连接数据库（会自动建立连接）
 require('./config/mongo');
 
@@ -62,16 +65,18 @@ app.use(express.urlencoded({ extended: false }));
 
 // 配置静态文件目录，使index.html等静态文件能被访问
 app.use(express.static(path.join(__dirname, 'public')));
+/*
+app.use(express.static(path.join(__dirname, 'public'), {
+  index: 'index.html', // 访问根路径时优先返回public下的index.html
+  fallthrough: false   // 匹配到静态文件后不再继续执行后续路由（可选，根据需求调整）
+}));
+*/
 
 // 路由
 app.use('/', indexRouter);
 app.use('/api', apiRouter);
 app.use('/agent/api', agentApiRouter);
-
-
-
-
-
+app.use('/agent', agentRouter);
 
 // 启动服务器
 app.listen(PORT, () => {

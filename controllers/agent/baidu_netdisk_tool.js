@@ -250,16 +250,16 @@ class BaiduNetdiskTool {
     try {
       // 1. 常量定义：单步上传最大支持 4GB（百度网盘官方限制）
       const MAX_SINGLE_FILE_SIZE = 4 * 1024 * 1024 * 1024; // 4GB（字节）
-
+      
       // 2. 获取当前月份目录并创建（保留原逻辑）
       const monthDir = this.getCurrentMonthDir(baseNetdiskPath);
       await this.createNetdiskDir(monthDir);
-
+      
       // 3. 准备文件信息（校验大小 + 获取基础信息）
       //const fileName = path.basename(filePath);
       const stats = fs.statSync(filePath);
       const fileSize = stats.size;
-
+      
       // 校验单步上传文件大小限制
       if (fileSize > MAX_SINGLE_FILE_SIZE) {
         throw new Error(
@@ -269,13 +269,14 @@ class BaiduNetdiskTool {
 
       const fileStream = fs.createReadStream(filePath);
       const finalFilePath = path.posix.join(monthDir, fileName); // 网盘最终保存路径（POSIX 格式，兼容网盘路径规范）
-
+      //console.log(filePath)
       // 4. 单步上传核心逻辑（直接调用上传接口，无需分片/确认）
       const form = new FormData();
       form.append('file', fileStream); // 追加文件流
-
+      //console.log(`${this.apiBaseUrl}/pcs/file/upload`,finalFilePath)
       const uploadResponse = await axios.post(
-        `${this.apiBaseUrl}/file/upload`, // 百度网盘单步上传 API 端点
+        //`${this.apiBaseUrl}/file/upload`, // 百度网盘单步上传 API 端点
+        'https://c3.pcs.baidu.com/rest/2.0/pcs/file',
         form,
         {
           headers: form.getHeaders(), // 自动携带 FormData 相关头信息
@@ -285,11 +286,11 @@ class BaiduNetdiskTool {
             method: 'upload', // 接口方法（固定值）
             access_token: this.config.accessToken, // 授权令牌
             path: finalFilePath, // 网盘保存路径（含目录+文件名）
-            size: fileSize, // 文件大小（字节）
-            overwrite: 1 // 可选：文件已存在时覆盖（1=覆盖，0=不覆盖，默认1）
+            ondup: 'overwrite' // 文件大小（字节）
           }
         }
       );
+      console.log(uploadResponse)
 
       // 5. 响应错误处理（沿用百度网盘 API 错误码规范）
       if (uploadResponse.data.error_code) {
