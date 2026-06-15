@@ -1,0 +1,62 @@
+
+<div class="w-full h-full flex flex-col overflow-hidden">
+
+  <!-- 引入通用方法 -->
+  <%- include('./producer/common.ejs') %>
+
+  <!-- ============ 上半部分:左侧 Markdown + 分隔线 + 右侧 iframe ============
+       用内联 style 显式约束高度:flex:1 1 0 占据父级剩余空间,
+       min-height:0 打破 flex 子项默认的 min-height:auto,让内部 overflow 能正常工作。 -->
+  <div class="flex overflow-hidden" style="flex: 1 1 0; min-height: 0;">
+
+    <!-- 左侧面板:七个区块
+         布局策略:
+           - 不用 flex:1 平分高度(内容多了会被压缩,少了又显得空旷)
+           - 改为:每块给一个最小高度,内容自然撑开
+           - 整个左侧面板 overflow-y:auto,超出可上下滚动 -->
+    <div id="left-pane" class="bg-gray-100 p-4 flex flex-col gap-4"
+         style="width: 50%; min-height: 0; overflow-y: auto;">
+      <%- include('./producer/left-section-query.ejs') %>       <!-- 产品功能需求 -->
+      <%- include('./producer/left-section-version.ejs') %>     <!-- 版本信息(上次修改) -->
+      <%- include('./producer/left-section-error.ejs') %>       <!-- 错误告警(必须修复的问题),紧贴上次修改下方 -->
+      <%- include('./producer/left-section-recommend.ejs') %>   <!-- 功能设计灵感 -->
+      <%- include('./producer/left-section-check.ejs') %>       <!-- 问题技术分析 -->
+      <%- include('./producer/left-section-showinfo.ejs') %>    <!-- 生成结果分析 -->
+      <%- include('./producer/left-section-techdoc.ejs') %>     <!-- 技术文档 -->
+    </div>
+
+    <!-- 可拖动分隔线 -->
+    <div id="resizer" title="拖动调整宽度(双击恢复 50/50)"></div>
+
+    <!-- 右侧面板:iframe + 标尺 -->
+    <%- include('./producer/right-iframe-ruler.ejs') %>
+  </div>
+
+  <!-- ============ 底部操作栏 ============ -->
+  <%- include('./producer/bottom-action-bar.ejs') %>
+
+  <!-- 全局初始化JS -->
+  <script>
+    document.addEventListener('DOMContentLoaded', async () => {
+      // 初始化页面数据(产品需求 + 技术文档 + 解析信息 + 错误告警 + 版本信息 + iframe)
+      await initPageData();
+      // 初始化状态行(显示"暂无执行记录"或上次结果)
+      updateLastCommandInfo();
+      // 初始化折叠面板
+      initCollapsibleSections();
+      // 初始化拖动分隔线
+      initResizer();
+      // 初始化标尺
+      initRulers();
+      // 恢复左侧面板的滚动位置和宽度(必须在 initResizer 之后,
+      // 否则 resizer 自己的初始宽度逻辑会覆盖这里的恢复值;
+      // 也必须在 initPageData 之后,内容已渲染才能定位到正确滚动位置)
+      initLeftPaneState();
+      // 底部栏左右分隔线的拖拽 + 宽度持久化
+      initBottomBarResizer();
+      // 文件上传模块:初始化并把接口挂到 window,
+      // 供 bottom-action-bar 的"修改需求"按钮读取已上传文件
+      window.fileUploadModule = initFileUpload();
+    });
+  </script>
+</div>

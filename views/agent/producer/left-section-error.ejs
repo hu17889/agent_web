@@ -1,0 +1,90 @@
+<!-- 错误信息告警块:
+     数据来自 fun 接口的 error_info 字段,表示页面功能里必须修复的问题。
+     - 不是一个可折叠 section(没有 .section class):折叠掉等于忽略告警,违背"必须修改"的语义
+     - 默认 hidden,initPageData 中只在 error_info 非空时移除 hidden 并填充内容
+     - 红色配色 + ⚠ 图标,与下方灰色 hint 形成层级对比,凸显紧急性 -->
+<div id="error-info-banner"
+     class="hidden flex items-start gap-2 p-3 rounded border-l-4 border-red-500 bg-red-50 text-sm text-red-700"
+     style="flex-shrink: 0;">
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"
+       stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+       width="16" height="16" class="flex-shrink-0 mt-0.5">
+    <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
+    <line x1="12" y1="9" x2="12" y2="13"></line>
+    <line x1="12" y1="17" x2="12.01" y2="17"></line>
+  </svg>
+  <div class="flex-1 min-w-0">
+    <div class="font-semibold mb-0.5">必须修复的问题（在下次`执行需求/整理代码`会自行修复）</div>
+    <!-- 用 whitespace-pre-wrap 让后端返回的换行能正常显示 -->
+    <div id="error-info-content" class="leading-snug" style="white-space: pre-wrap; word-break: break-word;"></div>
+  </div>
+</div>
+
+<!-- 警告信息告警块:
+     数据来自 fun 接口的 warn_info 字段,表示页面功能里"非必须修复"的问题。
+     - 与上方红色 error 块结构一致,但语义更轻:不会被自动修复,需用户自行「修改需求」处理
+     - 同样不是可折叠 section,默认 hidden,renderWarnInfo 中只在 warn_info 非空时显示
+     - 黄色配色,与上方红色块形成"必须 vs 非必须"的层级对比 -->
+<div id="warn-info-banner"
+     class="hidden flex items-start gap-2 p-3 rounded border-l-4 border-yellow-500 bg-yellow-50 text-sm text-yellow-700"
+     style="flex-shrink: 0;">
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"
+       stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+       width="16" height="16" class="flex-shrink-0 mt-0.5">
+    <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
+    <line x1="12" y1="9" x2="12" y2="13"></line>
+    <line x1="12" y1="17" x2="12.01" y2="17"></line>
+  </svg>
+  <div class="flex-1 min-w-0">
+    <div class="font-semibold mb-0.5">非必须修复的问题（自行`修改需求`）</div>
+    <!-- 用 whitespace-pre-wrap 让后端返回的换行能正常显示 -->
+    <div id="warn-info-content" class="leading-snug" style="white-space: pre-wrap; word-break: break-word;"></div>
+  </div>
+</div>
+
+<script>
+  /**
+   * 渲染顶部错误信息告警块。
+   * 非空字符串才显示,其他情况(空字符串、null、undefined、非字符串)一律隐藏整块。
+   * 用 textContent 而不是 innerHTML —— error_info 是后端返回的纯文本(可能含换行),
+   * 走 textContent 自动转义 HTML 特殊字符,杜绝 XSS;CSS 的 white-space:pre-wrap 负责换行。
+   * 挂到 window 上由 common.ejs 的 initPageData 调用。
+   *
+   * @param {string} info  fun 接口返回的 error_info 字段
+   */
+  window.renderErrorInfo = function (info) {
+    const errorInfoBanner  = document.getElementById('error-info-banner');
+    const errorInfoContent = document.getElementById('error-info-content');
+    if (!errorInfoBanner || !errorInfoContent) return;
+    const text = (typeof info === 'string') ? info.trim() : '';
+    if (text) {
+      errorInfoContent.textContent = text;
+      errorInfoBanner.classList.remove('hidden');
+    } else {
+      errorInfoContent.textContent = '';
+      errorInfoBanner.classList.add('hidden');
+    }
+  };
+
+  /**
+   * 渲染警告信息告警块(黄色,非必须修复的问题)。
+   * 逻辑与 renderErrorInfo 完全一致:非空字符串才显示,否则隐藏整块;
+   * 同样用 textContent 防 XSS,white-space:pre-wrap 负责换行。
+   * 挂到 window 上由 common.ejs 的 renderPageData 调用。
+   *
+   * @param {string} info  fun 接口返回的 warn_info 字段
+   */
+  window.renderWarnInfo = function (info) {
+    const warnInfoBanner  = document.getElementById('warn-info-banner');
+    const warnInfoContent = document.getElementById('warn-info-content');
+    if (!warnInfoBanner || !warnInfoContent) return;
+    const text = (typeof info === 'string') ? info.trim() : '';
+    if (text) {
+      warnInfoContent.textContent = text;
+      warnInfoBanner.classList.remove('hidden');
+    } else {
+      warnInfoContent.textContent = '';
+      warnInfoBanner.classList.add('hidden');
+    }
+  };
+</script>

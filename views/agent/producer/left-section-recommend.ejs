@@ -1,0 +1,444 @@
+<!-- 功能设计灵感:填写输入框(可选) + 点击"确定",
+     从 /agent/api/recommend_advice 拉取推荐列表(advice_command="功能修改建议") -->
+<div class="section flex flex-col" data-section="recommend" style="flex-shrink: 0;">
+  <h3 class="section-header text-lg font-semibold mb-2 flex items-center gap-2 cursor-pointer select-none">
+    <span class="section-arrow inline-block transition-transform">▼</span>
+    <span>功能设计灵感</span>
+  </h3>
+  <div class="section-body">
+    <!-- 输入行:文本框 + 上传按钮 + 确定按钮 -->
+    <div class="flex gap-2 mb-2 items-center">
+      <div class="relative flex-1 min-w-0">
+        <!-- 从 <input> 改成 <textarea>:支持聚焦撑高显示多行,方便输入长内容。
+             list 对 textarea 无效,且历史下拉已改为 createInputHistory 自定义面板,故移除。
+             默认 height:38px(单行,与同行按钮 py-2 齐平),
+             聚焦撑到 100px,失焦回 38px(若有内容则保持,避免缩回挡内容)。 -->
+        <textarea
+          id="recommend-query-input"
+          autocomplete="off"
+          maxlength="200"
+          placeholder="输入推荐方向(可选)..."
+          class="w-full pl-3 pr-16 py-2 text-sm border border-gray-300 rounded outline-none focus:border-blue-500 resize-none transition-[height] duration-150"
+          style="height:38px;"
+        ></textarea>
+        <!-- 字数计数器:贴右下角(textarea 多行时居中会跑偏) -->
+        <span id="recommend-counter"
+              class="pointer-events-none absolute right-3 bottom-1.5 text-xs text-gray-400 tabular-nums">0/200</span>
+      </div>
+      <datalist id="recommend-history"></datalist>
+
+      <button id="recommend-confirm-btn"
+              class="px-4 py-2 bg-blue-500 text-white text-sm rounded hover:bg-blue-700 transition-colors whitespace-nowrap">确定</button>
+
+      <!-- 上传按钮(+) + 历史文件弹窗
+           位置:确定按钮右侧(原在输入框右侧)。与「问题和技术分析」区对齐。
+           结构 / 行为与该区加号完全一致,只是 id 换成 recommend- 前缀,
+           由本文件脚本里 initFileUpload(...) 驱动。
+           加号与弹窗包在同一 #recommend-upload-wrap 内。 -->
+      <div id="recommend-upload-wrap" class="relative flex-shrink-0">
+        <button id="recommend-upload-btn" type="button"
+                title="上传文件(单个,≤50MB)"
+                class="w-9 h-9 flex items-center justify-center text-xl leading-none
+                       bg-gray-100 text-gray-600 rounded border border-gray-300
+                       hover:bg-gray-200 transition-colors">+</button>
+
+        <!-- 历史文件弹窗:默认 hidden。
+             定位由 initFileUpload 的 floating 模式接管(见下方脚本
+             floating:true):打开时改用 fixed 定位,左边框对齐加号
+             按钮左边框、底边贴加号上沿。用 fixed 是为了脱离 #left-pane
+             的 overflow-y:auto 裁切,使弹窗能向右溢出、覆盖在 iframe 上面。
+             这里 class 里的 bottom-full/left-0 仅作 hidden 时的占位,
+             实际显示位置由脚本的内联 style 决定。 -->
+        <div id="recommend-upload-history"
+             class="hidden absolute bottom-full left-0 pb-2 z-50 w-[28rem]">
+          <div class="p-3 rounded-lg shadow-xl border border-gray-200 bg-white">
+            <!-- 图片预览区:悬停 file_type 为"图片"的文件按钮时显示。
+                 横向布局:左图片 + 右信息块(大小 / 尺寸 / 格式)。
+                 显隐由脚本切换 hidden 类(移除后 flex 类生效成为弹性容器);
+                 图片/信息块的尺寸用内联 style 写死,不依赖 Tailwind 任意值类,
+                 避免信息块被图片挤成 0 宽而看不见。 -->
+            <div id="recommend-history-preview" class="flex mb-2"
+                 style="height:8rem; align-items:flex-start; gap:12px;">
+              <img id="recommend-history-preview-img" alt="预览"
+                   class="rounded border border-gray-200"
+                   style="max-height:8rem; width:55%; flex-shrink:0; object-fit:contain; visibility:hidden;">
+              <!-- 信息块内容由脚本 renderPreviewMeta 填充 -->
+              <div id="recommend-history-preview-meta"
+                   class="text-xs text-gray-700"
+                   style="flex:1 1 0%; min-width:0; font-size:12px; line-height:1.6; color:#374151; word-break:break-all;"></div>
+            </div>
+            <div class="grid grid-cols-2 gap-3">
+              <div>
+                <div class="text-xs font-medium text-gray-500 mb-1.5">全部文件</div>
+                <div id="recommend-history-whole" class="flex flex-col gap-1" style="max-height:178px; overflow-y:auto;"></div>
+              </div>
+              <div>
+                <div class="text-xs font-medium text-gray-500 mb-1.5">当前任务文件</div>
+                <div id="recommend-history-task" class="flex flex-col gap-1" style="max-height:178px; overflow-y:auto;"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <!-- 隐藏的原生文件选择框:每次点 + 都重置 value,保证选同一文件也能再次触发 change -->
+      <input type="file" id="recommend-file-input" class="hidden">
+
+      <!-- 看不懂按钮 + 右侧弹窗
+           与「问题和技术分析」区同款实现,只是:
+             - id 前缀为 recommend-
+             - advice_command 为「功能修改建议分析」
+           - 启用规则:下方结果列表(#recommend-list)有 <button> 时启用,空时禁用
+           - 弹窗 fixed 定位浮在按钮右侧、可覆盖到 iframe 上
+           - 缓存:advice_contend + listVersion 双重判定,任一变化都重新请求 -->
+      <div id="recommend-confused-wrap" class="relative">
+        <button id="recommend-confused-btn" type="button" disabled
+                class="px-4 py-2 bg-amber-500 text-white text-sm rounded
+                       hover:bg-amber-700 transition-colors whitespace-nowrap
+                       disabled:bg-gray-300 disabled:cursor-not-allowed">看不懂</button>
+
+        <!-- 弹窗:默认 hidden,位置由脚本动态计算。
+             display 不在内联 style 里,避免盖过 .hidden 的 display:none。 -->
+        <div id="recommend-confused-popover"
+             class="hidden flex flex-col rounded-lg shadow-xl border border-gray-200 bg-white"
+             style="position:fixed; z-index:9999; width:28rem; max-height:60vh;">
+          <div class="flex items-center justify-between px-3 py-2 border-b border-gray-200"
+               style="flex-shrink:0;">
+            <div class="text-sm font-medium text-gray-800">解释说明</div>
+            <button id="recommend-confused-close" type="button"
+                    class="text-gray-400 hover:text-gray-600 text-lg leading-none">&times;</button>
+          </div>
+          <!-- markdown-body:与其他区块的 markdown 样式统一。 -->
+          <div id="recommend-confused-text"
+               class="markdown-body px-3 py-2"
+               style="flex:1; min-height:0; overflow-y:auto;">
+            <span class="text-gray-400">点击「看不懂」获取解释</span>
+          </div>
+        </div>
+      </div>
+    </div>
+    <!-- 已上传文件标签区:点击"确定"时这些文件的 url 会拼到输入框内容之后。
+         默认 hidden,有文件时由脚本显示。flex-wrap 让多个标签并排+换行。 -->
+    <div id="recommend-uploaded-files" class="hidden flex flex-wrap gap-2 mb-2"></div>
+    <!-- 结果按钮列表 -->
+    <div id="recommend-list"
+         class="bg-white rounded border border-gray-200 p-4 flex flex-col gap-2"
+         style="min-height: 120px;">
+      <div class="text-sm text-gray-400">点击"确定"获取推荐</div>
+    </div>
+  </div>
+</div>
+
+<script>
+  // "功能设计灵感" 区块的事件绑定
+  // 走 /recommend_advice + advice_command="功能修改建议"
+  document.addEventListener('DOMContentLoaded', () => {
+    const recommendListEl     = document.getElementById('recommend-list');
+    const recommendInputEl    = document.getElementById('recommend-query-input');
+    const recommendConfirmBtn = document.getElementById('recommend-confirm-btn');
+
+    // 输入框历史下拉(最多 5 条,LRU 去重)
+    const recommendHistory = window.createInputHistory(
+      recommendInputEl,
+      document.getElementById('recommend-history'),
+      'recommend'
+    );
+
+    // 输入框 200 字限制 + 计数器
+    window.initCharLimit(recommendInputEl, 200,
+      document.getElementById('recommend-counter'));
+
+    // ---- 缓存上一次的输入框文本 + 结果选项 ----
+    // 刷新页面后回填,避免用户上次输入和拉到的推荐选项丢失。
+    // 必须在下方「看不懂」按钮的 updateConfusedEnabled() 初始判定之前执行,
+    // 这样回填出结果选项后,「看不懂」按钮能据此正确启用。
+    window.bindInputCache(recommendInputEl, 'recommend');
+    // 选项右侧「简化设计」动作配置(同「问题和技术分析」区机制):
+    //   复制按钮(文字版)会自动渲染,再加一个「简化设计」变换按钮。
+    const recommendSimplifyConfig = {
+      buildBaseContend: buildAdviceContend,
+      cacheKey: 'recommend',
+      actions: [
+        { label: '简化设计', adviceCommand: '简化设计', component: 'recommend_simplify_btn' },
+        // 延展设计:位于简化设计下方
+        { label: '延展设计', adviceCommand: '延展设计', component: 'recommend_extend_btn' }
+      ]
+    };
+    window.restoreSectionOptions(recommendListEl, 'recommend', '推荐', recommendSimplifyConfig);
+
+    // ---- 聚焦撑高 ----
+    // textarea 默认单行高(38px,与同行按钮 py-2 齐平),聚焦撑到 100px 方便输入。
+    // 失焦时:有内容保持 100px(避免缩回挡住已输入文本),空才回 38px。
+    // 本区「确定」成功后不清空输入框,无需像底部那样监听 input 事件。
+    recommendInputEl.addEventListener('focus', () => { recommendInputEl.style.height = '100px'; });
+    recommendInputEl.addEventListener('blur', () => {
+      if (!recommendInputEl.value.trim()) recommendInputEl.style.height = '38px';
+    });
+
+    // ---- 本区块独立的文件上传模块 ----
+    // 复用 common.ejs 的 initFileUpload 工厂,传入 recommend- 前缀的一套 id,
+    // 得到与其它区互相独立的上传组件(各自维护自己的文件列表)。
+    // 拼接逻辑(buildLinkBlock)与「问题和技术分析」区完全一致;拼好的
+    // 内容作为本区块发往后端的"用户输入内容"字段(advice_contend)。
+    const recommendFileUpload = window.initFileUpload({
+      uploadBtnId:         'recommend-upload-btn',
+      fileInputId:         'recommend-file-input',
+      uploadedFilesId:     'recommend-uploaded-files',
+      uploadWrapId:        'recommend-upload-wrap',
+      uploadHistoryId:     'recommend-upload-history',
+      historyWholeId:      'recommend-history-whole',
+      historyTaskId:       'recommend-history-task',
+      historyPreviewId:    'recommend-history-preview',
+      historyPreviewImgId: 'recommend-history-preview-img',
+      historyPreviewMetaId:'recommend-history-preview-meta',
+      // inputId:本区输入框 id。粘贴截图上传监听挂在它上面;
+      // 不传会回退到默认 new_query,导致粘贴监听挂错框。
+      inputId:             'recommend-query-input',
+      // floating:用 fixed 定位浮动弹窗,左边框对齐加号按钮,
+      // 脱离 #left-pane 的 overflow 裁切,可覆盖到右侧 iframe 上。
+      floating:            true,
+      // voicefrom 组件名:推荐区上传
+      component:           'recommend_upload_btn'
+    });
+
+    /**
+     * 触发"功能设计灵感"列表拉取。adviceContend 可空。
+     */
+    function fetchRecommendList(adviceContend) {
+      return window.fetchAndRenderRecommend({
+        containerEl: recommendListEl,
+        displayPrefix: '推荐',
+        adviceContend: adviceContend,
+        adviceCommand: '功能修改建议',
+        // 命令行显示的命令名,与区块功能名一致
+        commandName: '功能设计灵感',
+        // voicefrom 组件名:推荐区(功能设计灵感)触发
+        component: 'recommend_btn',
+        // 结果选项缓存 key:成功拉取后写入,刷新后回填
+        cacheKey: 'recommend',
+        // 每个选项右侧的「简化设计」动作(配置见上方 recommendSimplifyConfig)
+        simplify: recommendSimplifyConfig
+      });
+    }
+
+    /**
+     * 拼接当次请求的 advice_contend:输入框文本 +(可选)文件链接块。
+     * 输入框原文在前、链接块在后,用单换行分隔;输入框为空则只发链接块。
+     * 供「确定」和「看不懂」两个按钮共用,确保两者构造规则完全一致。
+     * (本区无「问题和技术分析」区那样的页面日志附加,故只有两段。)
+     */
+    function buildAdviceContend() {
+      const val = recommendInputEl.value.trim();
+      let contend = val;
+      if (recommendFileUpload.hasFiles()) {
+        const linkBlock = recommendFileUpload.buildLinkBlock();
+        contend = val ? `${val}\n${linkBlock}` : linkBlock;
+      }
+      return contend;
+    }
+
+    // 用区内输入框内容触发拉取,允许空值。
+    // 若有已上传文件,把文件链接块拼到输入框文本之后一起发送——
+    // 拼接逻辑与「问题和技术分析」区一致:输入框原文在前,链接块在后;
+    // 拼接只在点击这一刻在内存里做,不写回输入框,不影响 200 字限制。
+    function triggerRecommend() {
+      const val = recommendInputEl.value.trim();
+      recommendHistory.record(val); // 只把用户手打内容入历史,不含链接块
+      // finalContend 作为 advice_contend(该区块的用户输入内容字段)发出
+      fetchRecommendList(buildAdviceContend());
+    }
+
+    recommendConfirmBtn.addEventListener('click', triggerRecommend);
+    // 回车提交已停用:统一只通过点击确定按钮提交。
+
+    // ============================================================
+    // 「看不懂」按钮 + 解释弹窗
+    //   与「问题和技术分析」区同款实现,只是 advice_command 不同:
+    //     advice_command = "功能修改建议分析"
+    //   - 启用规则:#recommend-list 有 <button>(真实结果项)时启用,否则禁用
+    //   - 点击:调 /recommend_advice,其余字段与「确定」一致(含输入+文件链接拼接)
+    //   - 缓存:advice_contend + listVersion 双重判定,任一变化都重新请求
+    //   - 弹窗 fixed 定位浮在按钮右侧,可覆盖到 iframe 上
+    // ============================================================
+    const confusedBtn   = document.getElementById('recommend-confused-btn');
+    const confusedWrap  = document.getElementById('recommend-confused-wrap');
+    const confusedPop   = document.getElementById('recommend-confused-popover');
+    const confusedTextEl= document.getElementById('recommend-confused-text');
+    const confusedClose = document.getElementById('recommend-confused-close');
+
+    if (confusedBtn && confusedPop) {
+      // 缓存:advice_contend、上次结果文本、当时的列表版本号
+      let lastAdviceContend = null;
+      let lastResultText    = '';
+      let lastListVersion   = -1;
+      let listVersion       = 0;
+
+      /**
+       * 根据 #recommend-list 当前内容启用/禁用按钮。
+       * 单向规则:
+       *   - 列表为空 -> 必须 disabled(强制纠正)
+       *   - 列表非空且非请求中(data-busy 未设)-> 启用
+       * 仅在不一致时才写,避免 disabled-observer 触发循环。
+       */
+      function updateConfusedEnabled() {
+        const hasResults = recommendListEl.querySelector('button') !== null;
+        if (!hasResults && !confusedBtn.disabled) {
+          confusedBtn.disabled = true;
+        } else if (hasResults && confusedBtn.disabled && !confusedBtn.dataset.busy) {
+          confusedBtn.disabled = false;
+        }
+      }
+      updateConfusedEnabled();
+      // 列表变化:确定按钮拉新结果、清空、重渲染都会触发。
+      // 同时 bump 版本号,用于缓存命中判断 —— 列表变了就让缓存失效。
+      new MutationObserver(() => {
+        listVersion++;
+        updateConfusedEnabled();
+      }).observe(recommendListEl, { childList: true, subtree: false });
+      // 按钮 disabled 变化:setControlsDisabled(false) 会无条件解禁,
+      // 这里按列表状态纠正(列表空时撤销错误启用)。
+      new MutationObserver(updateConfusedEnabled)
+        .observe(confusedBtn, { attributes: true, attributeFilter: ['disabled'] });
+
+      /** 把弹窗 fixed 定位到按钮右侧;视口空间不够时贴边收缩。 */
+      function positionPopover() {
+        const r = confusedBtn.getBoundingClientRect();
+        const GAP = 8, MARGIN = 8;
+        const popW = confusedPop.offsetWidth;
+        let left = r.right + GAP;
+        if (left + popW + MARGIN > window.innerWidth) {
+          left = Math.max(MARGIN, window.innerWidth - popW - MARGIN);
+        }
+        confusedPop.style.left = `${left}px`;
+        const popH = confusedPop.offsetHeight;
+        let top = r.top;
+        if (top + popH + MARGIN > window.innerHeight) {
+          top = Math.max(MARGIN, window.innerHeight - popH - MARGIN);
+        }
+        confusedPop.style.top = `${top}px`;
+      }
+
+      function openPopover()  { confusedPop.classList.remove('hidden'); positionPopover(); }
+      function closePopover() { confusedPop.classList.add('hidden'); }
+      function isPopoverOpen(){ return !confusedPop.classList.contains('hidden'); }
+
+      if (confusedClose) confusedClose.addEventListener('click', closePopover);
+      document.addEventListener('click', (e) => {
+        if (!isPopoverOpen()) return;
+        if (confusedWrap.contains(e.target) || confusedPop.contains(e.target)) return;
+        closePopover();
+      });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && isPopoverOpen()) closePopover();
+      });
+
+      /**
+       * 点击「看不懂」:调 /recommend_advice 取解释文本。
+       * 请求体复用「确定」的输入拼接逻辑,只把 advice_command 改为「功能修改建议分析」。
+       * 走完整命令行生命周期。
+       */
+      async function triggerConfused() {
+        if (confusedBtn.disabled) return;
+
+        // 复用「确定」的输入拼接(输入框文本 + 文件链接块),
+        // 保证两按钮发给后端的 advice_contend 完全一致,差异仅在 advice_command。
+        const adviceContend = buildAdviceContend();
+
+        // 缓存命中:advice_contend 一致、列表版本号一致、上次结果非空 -> 复用
+        if (lastAdviceContend !== null
+            && adviceContend === lastAdviceContend
+            && listVersion === lastListVersion
+            && lastResultText) {
+          openPopover();
+          window.renderMarkdown(confusedTextEl, lastResultText);
+          return;
+        }
+
+        openPopover();
+        confusedTextEl.innerHTML = '<span class="text-gray-400">加载中…</span>';
+
+        const lastCommand = window.lastCommand;
+        const startedAt = performance.now();
+        lastCommand.name = '看不懂';
+        lastCommand.time = window.formatTime();
+        lastCommand.duration = '';
+        lastCommand.status = 'pending';
+        lastCommand.msg = '运行中…';
+        window.updateLastCommandInfo();
+        window.setControlsDisabled(true);
+        // busy 标记:防止 disabled-observer 误把请求中的按钮反向启用
+        confusedBtn.dataset.busy = '1';
+
+        try {
+          const queryMd = document.getElementById('query-markdown');
+          const newestPrd = (queryMd && queryMd.dataset.rawMarkdown) != null
+            ? queryMd.dataset.rawMarkdown
+            : (queryMd ? (queryMd.textContent || '').trim() : '');
+          const res = await fetch(`${window.API_BASE}/recommend_advice`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              // voicefrom:功能设计灵感区「看不懂」按钮对应位置
+              voicefrom: 'pcweb.producer.recommend_confused_btn',
+              task_name: window.taskName,
+              newest_prd: newestPrd,
+              advice_contend: adviceContend || '',
+              advice_command: '功能修改建议分析'
+            })
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const resp = await res.json();
+          if (resp.code !== 0) throw new Error(resp.message || `业务错误 code=${resp.code}`);
+
+          // 说明文本在 data.result(与列表接口同结构);
+          // 兼容旧结构:data 直接是字符串/对象/JSON 字符串
+          let rawResult;
+          if (resp.data && typeof resp.data === 'object' && resp.data.result !== undefined) {
+            rawResult = resp.data.result;
+          } else {
+            rawResult = resp.data;
+          }
+          // rawResult 可能是字符串/对象/JSON 字符串,做兼容处理
+          let text = '';
+          if (typeof rawResult === 'string') {
+            try {
+              const parsed = JSON.parse(rawResult);
+              text = typeof parsed === 'string' ? parsed : JSON.stringify(parsed, null, 2);
+            } catch (e) {
+              text = rawResult;
+            }
+          } else {
+            text = rawResult == null ? '' : JSON.stringify(rawResult, null, 2);
+          }
+          const finalText = text || '(无内容)';
+          if (text) {
+            window.renderMarkdown(confusedTextEl, finalText);
+          } else {
+            confusedTextEl.textContent = finalText;
+          }
+          // 仅缓存非空真实内容,空结果不缓存,下次同样输入仍会重试
+          if (text) {
+            lastAdviceContend = adviceContend;
+            lastResultText = text;
+            lastListVersion = listVersion;
+          }
+          lastCommand.status = 'success';
+          lastCommand.msg = '执行成功';
+        } catch (err) {
+          console.error('看不懂请求失败:', err);
+          confusedTextEl.innerHTML = '<span class="text-red-500">加载失败</span>';
+          lastCommand.status = 'error';
+          lastCommand.msg = '执行失败';
+        } finally {
+          lastCommand.duration = window.formatDuration(performance.now() - startedAt);
+          window.updateLastCommandInfo();
+          window.saveLastCommand();
+          delete confusedBtn.dataset.busy;
+          window.setControlsDisabled(false);
+          updateConfusedEnabled();
+          if (isPopoverOpen()) positionPopover();
+        }
+      }
+      confusedBtn.addEventListener('click', triggerConfused);
+    }
+  });
+</script>

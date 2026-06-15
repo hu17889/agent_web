@@ -1,0 +1,235 @@
+
+<!-- 浏览器端按需加载 Chart.js（layout 头部未引入，放在 body 内即可） -->
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+
+<div class="h-full overflow-auto bg-gray-50">
+  <div class="container mx-auto px-4 py-6 max-w-5xl">
+
+    <!-- 顶部标题与操作区 -->
+    <div class="flex flex-wrap items-center justify-between gap-3 mb-6">
+      <div class="min-w-0">
+        <h1 class="text-xl font-semibold text-gray-800">任务访问量统计</h1>
+        <p class="text-sm text-gray-500 mt-1">
+          每日 <code class="px-1 bg-gray-100 rounded text-gray-700">access_count</code> 趋势 ·
+          uid：<span id="uidLabel" class="font-mono text-gray-700"></span>
+        </p>
+        <p class="text-xs text-gray-400 mt-1 break-all">
+          task_name：<span id="taskLabel" class="font-mono"></span>
+        </p>
+      </div>
+      <button id="refreshBtn"
+        class="px-4 py-2 rounded bg-blue-600 text-white text-sm hover:bg-blue-700 transition-colors shrink-0">
+        刷新数据
+      </button>
+    </div>
+
+    <!-- 汇总指标卡片 -->
+    <div id="statCards" class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
+      <div class="bg-white rounded-lg shadow-sm border border-gray-100 p-4">
+        <div class="text-xs text-gray-500">累计访问</div>
+        <div id="sumValue" class="text-lg font-semibold text-gray-800 mt-1">—</div>
+      </div>
+      <div class="bg-white rounded-lg shadow-sm border border-gray-100 p-4">
+        <div class="text-xs text-gray-500">统计天数</div>
+        <div id="daysValue" class="text-lg font-semibold text-gray-800 mt-1">—</div>
+      </div>
+      <div class="bg-white rounded-lg shadow-sm border border-gray-100 p-4">
+        <div class="text-xs text-gray-500">日均访问</div>
+        <div id="avgValue" class="text-lg font-semibold text-gray-800 mt-1">—</div>
+      </div>
+      <div class="bg-white rounded-lg shadow-sm border border-gray-100 p-4">
+        <div class="text-xs text-gray-500">单日峰值</div>
+        <div id="maxValue" class="text-lg font-semibold text-gray-800 mt-1">—</div>
+        <div id="maxDate" class="text-xs text-gray-400 mt-0.5"></div>
+      </div>
+    </div>
+
+    <!-- 图表卡片 -->
+    <div class="bg-white rounded-lg shadow-sm border border-gray-100 p-4">
+      <div id="statusBox" class="text-sm text-gray-500 py-10 text-center">数据加载中…</div>
+      <div id="chartWrap" class="relative hidden" style="height: 420px;">
+        <canvas id="accessChart"></canvas>
+      </div>
+    </div>
+
+  </div>
+</div>
+
+<script>
+(function () {
+  // ====== 参数由后端模板注入（JSON.stringify 保证安全转义，避免引号/特殊字符破坏 JS） ======
+  var UID = <%- JSON.stringify(typeof uid !== 'undefined' ? uid : 'hu17889') %>;
+  var TASK_NAME = <%- JSON.stringify(typeof taskName !== 'undefined' ? taskName : '') %>;
+
+  // 接口地址：页面与接口同源（都在 /agent 下），用相对路径规避跨域 / 混合内容问题
+  var API_URL = '/agent/api/get_task_stat?uid=' + encodeURIComponent(UID) +
+                '&task_name=' + encodeURIComponent(TASK_NAME);
+  // 如需直连完整地址：
+  // var API_URL = 'http://47.76.123.95:3001/agent/api/get_task_stat?uid=' + encodeURIComponent(UID) + '&task_name=' + encodeURIComponent(TASK_NAME);
+
+  var chart = null;
+  var $ = function (id) { return document.getElementById(id); };
+
+  $('uidLabel').textContent = UID;
+  $('taskLabel').textContent = TASK_NAME || '(未提供)';
+
+  function setStatus(msg, isError) {
+    var box = $('statusBox');
+    box.classList.remove('hidden');
+    $('chartWrap').classList.add('hidden');
+    box.textContent = msg;
+    box.className = 'text-sm py-10 text-center ' + (isError ? 'text-red-500' : 'text-gray-500');
+  }
+
+  // 取出数组：兼容 [..] / {data:[..]} / {code,data:[..]} / {result/list/rows/...} / {data:{list:[..]}}
+  function pickArray(json) {
+    if (Array.isArray(json)) return json;
+    if (json && typeof json === 'object') {
+      var keys = ['data', 'result', 'list', 'rows', 'records', 'items'];
+      for (var i = 0; i < keys.length; i++) {
+        var v = json[keys[i]];
+        if (Array.isArray(v)) return v;
+        if (v && Array.isArray(v.list)) return v.list;
+        if (v && Array.isArray(v.records)) return v.records;
+      }
+    }
+    return [];
+  }
+
+  function toNumber(x) {
+    if (x === null || x === undefined) return 0;
+    var n = parseFloat(x);
+    return isNaN(n) ? 0 : n;
+  }
+
+  // 统一日期为 YYYY-MM-DD 作为横轴 key
+  function normDate(d) {
+    if (d === null || d === undefined) return '';
+    var s = String(d);
+    if (/^\d{10,13}$/.test(s)) {
+      var t = s.length === 10 ? Number(s) * 1000 : Number(s);
+      return new Date(t).toISOString().slice(0, 10);
+    }
+    var m = s.match(/^\d{4}-\d{2}-\d{2}/);
+    return m ? m[0] : s;
+  }
+
+  // 按 stat_date 聚合 access_count（同一天多条则求和），按日期升序
+  function aggregate(list) {
+    var map = {};
+    list.forEach(function (row) {
+      if (!row || typeof row !== 'object') return;
+      var date = normDate(row.stat_date);
+      if (!date) return;
+      map[date] = (map[date] || 0) + toNumber(row.access_count);
+    });
+    var dates = Object.keys(map).sort();
+    return {
+      labels: dates,
+      values: dates.map(function (d) { return map[d]; })
+    };
+  }
+
+  function fmt(n) {
+    return Number(n).toLocaleString('zh-CN', { maximumFractionDigits: 2 });
+  }
+
+  function renderStats(labels, values) {
+    var sum = values.reduce(function (a, b) { return a + b; }, 0);
+    var days = labels.length;
+    var avg = days ? sum / days : 0;
+    var maxV = -Infinity, maxIdx = -1;
+    values.forEach(function (v, i) { if (v > maxV) { maxV = v; maxIdx = i; } });
+
+    $('sumValue').textContent = fmt(sum);
+    $('daysValue').textContent = days;
+    $('avgValue').textContent = fmt(avg);
+    $('maxValue').textContent = days ? fmt(maxV) : '—';
+    $('maxDate').textContent = days ? labels[maxIdx] : '';
+  }
+
+  function renderChart(labels, values) {
+    $('statusBox').classList.add('hidden');
+    $('chartWrap').classList.remove('hidden');
+
+    var ctx = $('accessChart').getContext('2d');
+    var gradient = ctx.createLinearGradient(0, 0, 0, 420);
+    gradient.addColorStop(0, 'rgba(37, 99, 235, 0.22)');
+    gradient.addColorStop(1, 'rgba(37, 99, 235, 0.00)');
+
+    if (chart) chart.destroy();
+    chart = new Chart(ctx, {
+      type: 'line',
+      data: {
+        labels: labels,
+        datasets: [{
+          label: 'access_count',
+          data: values,
+          borderColor: '#2563eb',
+          backgroundColor: gradient,
+          borderWidth: 2,
+          fill: true,
+          tension: 0.35,
+          pointRadius: labels.length > 60 ? 0 : 3,
+          pointHoverRadius: 5,
+          pointBackgroundColor: '#2563eb'
+        }]
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        interaction: { mode: 'index', intersect: false },
+        plugins: {
+          legend: { display: false },
+          tooltip: {
+            callbacks: {
+              label: function (item) { return 'access_count: ' + fmt(item.parsed.y); }
+            }
+          }
+        },
+        scales: {
+          x: {
+            title: { display: true, text: 'stat_date' },
+            grid: { display: false },
+            ticks: { maxRotation: 60, autoSkip: true, maxTicksLimit: 12 }
+          },
+          y: {
+            title: { display: true, text: 'access_count' },
+            beginAtZero: true,
+            ticks: { precision: 0 },   // 访问量是整数
+            grid: { color: '#f1f5f9' }
+          }
+        }
+      }
+    });
+  }
+
+  function load() {
+    setStatus('数据加载中…', false);
+    $('refreshBtn').disabled = true;
+
+    fetch(API_URL, { headers: { 'Accept': 'application/json' } })
+      .then(function (res) {
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.json();
+      })
+      .then(function (json) {
+        var list = pickArray(json);
+        if (!list.length) { setStatus('接口未返回可用数据。', true); return; }
+        var agg = aggregate(list);
+        if (!agg.labels.length) { setStatus('数据中未找到 stat_date / access_count 字段。', true); return; }
+        renderStats(agg.labels, agg.values);
+        renderChart(agg.labels, agg.values);
+      })
+      .catch(function (err) {
+        setStatus('加载失败：' + err.message + '（请检查接口是否可访问或是否存在跨域限制）', true);
+      })
+      .finally(function () {
+        $('refreshBtn').disabled = false;
+      });
+  }
+
+  $('refreshBtn').addEventListener('click', load);
+  load();
+})();
+</script>

@@ -3,6 +3,7 @@ const FormData = require('form-data');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const GlobalVars = require('../..//config/global_vars');
 
 // Token 存储文件路径（同目录下的 netdisk_token.json）
 const TOKEN_FILE_PATH = path.join(__dirname, 'netdisk_token.json');
@@ -21,9 +22,9 @@ class BaiduNetdiskTool {
 
     // 百度网盘API配置（需要替换为你的实际配置）
     this.config = {
-      appKey: 'igR6nZIsxbbSjnqHNeR7xjPQKjooNaJ7',
-      appSecret: 'U7NFcfWiDW5vSFaNFBaOXiqhUPnLIzGm',
-      redirectUri: 'http://47.76.123.95:3000/agent/api/baidu_authorize_redirect',
+      appKey: GlobalVars.get("baidu_netdist_app_key"),
+      appSecret: GlobalVars.get("baidu_netdist_app_secret"),
+      redirectUri: `${GlobalVars.get("baseUrl")}/agent/api/baidu_authorize_redirect`,
       accessToken: '', // 授权后获取的access_token
       refreshToken: '', // 授权后获取的refresh_token
       expiresIn: 0, // token过期时间
@@ -107,16 +108,21 @@ class BaiduNetdiskTool {
     try {
       const baseUrl = 'https://openapi.baidu.com/oauth/2.0/token';
       const params = {
+        openapi:'xpansdk',
         grant_type: 'authorization_code',
         code,
         client_id: this.config.appKey,
         client_secret: this.config.appSecret,
         redirect_uri: this.config.redirectUri,
       };
-
+      console.log("test")
       const response = await axios.get(baseUrl, {
         params: params,
+        headers: {
+          'User-Agent': 'pan.baidu.com' // 🔥 这是关键！Python 里带了，你之前没加
+        }
       });
+      console.log(response.data)
       
       const data = response.data;
       this.config.accessToken = data.access_token;

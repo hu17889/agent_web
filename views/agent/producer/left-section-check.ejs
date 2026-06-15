@@ -1,0 +1,533 @@
+<!-- 问题和技术分析:填写输入框(可选) + 点击"确定",
+     从 /agent/api/recommend_advice 拉取建议列表(advice_command="技术修改建议") -->
+<div class="section flex flex-col" data-section="check" style="flex-shrink: 0;">
+  <h3 class="section-header text-lg font-semibold mb-2 flex items-center gap-2 cursor-pointer select-none">
+    <span class="section-arrow inline-block transition-transform">▼</span>
+    <span>问题和技术分析</span>
+  </h3>
+  <div class="section-body">
+    <!-- 操作提示:四条带示例的使用场景。
+         视觉策略:
+           - 改用淡灰底 + 左侧细色条,把整块作为"参考说明"卡片与下方输入框分隔开
+           - 主文案 text-gray-600,例子 text-gray-400 形成两级灰度,
+             用户可以先快扫主文案,需要细节时再看括号里的例子
+           - 仍保留 text-xs 小字号,避免抢走主操作(输入框 + 确定按钮)的视觉权重 -->
+    <div class="mb-2 px-3 py-2 text-xs text-gray-600 leading-relaxed bg-gray-50 border-l-2 border-gray-300 rounded">
+      <ol class="list-decimal list-inside space-y-1">
+        <li>可填入模仿的页面链接,并描述具体的学习方向与目标
+          <span class="text-gray-400">(例:模仿目标页面的 UI 设计,{{http://learned.page}})</span>
+        </li>
+        <li>可填入想询问的实现方案
+          <span class="text-gray-400">(例:重构滤镜计算逻辑适配未来多种风格,应该怎么修改)</span>
+        </li>
+        <li>可填入想检查的问题
+          <span class="text-gray-400">(例:背景图手势操控会有问题吗？)</span>
+        </li>
+        <li>可填入当前页面功能出现的问题
+          <span class="text-gray-400">(例:点击按钮不生效)</span>
+        </li>
+        <li>可填入希望改进的功能点
+          <span class="text-gray-400">(例:图片亮度太高,希望能调暗一些)</span>
+        </li>
+      </ol>
+    </div>
+    <!-- 输入行:文本框 + 上传按钮 + 确定按钮 -->
+    <div class="flex gap-2 mb-2 items-center">
+      <div class="relative flex-1 min-w-0">
+        <!-- 从 <input> 改成 <textarea>:支持聚焦撑高显示多行,方便输入长内容。
+             list 对 textarea 无效,且历史下拉已改为 createInputHistory 自定义面板,故移除。
+             默认 height:38px(单行,与同行按钮 py-2 齐平),
+             聚焦撑到 100px,失焦回 38px(若有内容则保持,避免缩回挡内容)。 -->
+        <textarea
+          id="check-query-input"
+          autocomplete="off"
+          maxlength="200"
+          placeholder="输入要检查的内容(可选)..."
+          class="w-full pl-3 pr-16 py-2 text-sm border border-gray-300 rounded outline-none focus:border-blue-500 resize-none transition-[height] duration-150"
+          style="height:38px;"
+        ></textarea>
+        <!-- 字数计数器:贴右下角(textarea 多行时居中会跑偏) -->
+        <span id="check-counter"
+              class="pointer-events-none absolute right-3 bottom-1.5 text-xs text-gray-400 tabular-nums">0/200</span>
+      </div>
+      <datalist id="check-history"></datalist>
+
+      <button id="check-confirm-btn"
+              class="px-4 py-2 bg-blue-500 text-white text-sm rounded hover:bg-blue-700 transition-colors whitespace-nowrap">确定</button>
+
+      <!-- 上传按钮(+) + 历史文件弹窗
+           位置:确定按钮右侧(原在输入框右侧),理由是按钮密度更合理 ——
+           输入文字时不必被加号挤占视觉,操作链路也更线性(填内容 → 确定 → 上传)。
+           结构 / 行为与底部「修改需求」旁的加号完全一致,只是 id 换成
+           check- 前缀,由 left-section-check.ejs 脚本里 initFileUpload(...) 驱动。
+           加号与弹窗包在同一 #check-upload-wrap 内,鼠标在两者间移动不误关。 -->
+      <div id="check-upload-wrap" class="relative flex-shrink-0">
+        <button id="check-upload-btn" type="button"
+                title="上传文件(单个,≤50MB)"
+                class="w-9 h-9 flex items-center justify-center text-xl leading-none
+                       bg-gray-100 text-gray-600 rounded border border-gray-300
+                       hover:bg-gray-200 transition-colors">+</button>
+
+        <!-- 历史文件弹窗:默认 hidden。
+             定位由 initFileUpload 的 floating 模式接管(见下方脚本
+             floating:true):打开时改用 fixed 定位,左边框对齐加号
+             按钮左边框、底边贴加号上沿。用 fixed 是为了脱离 #left-pane
+             的 overflow-y:auto 裁切,使弹窗能向右溢出、覆盖在 iframe 上面。
+             这里 class 里的 bottom-full/left-0 仅作 hidden 时的占位,
+             实际显示位置由脚本的内联 style 决定。 -->
+        <div id="check-upload-history"
+             class="hidden absolute bottom-full left-0 pb-2 z-50 w-[28rem]">
+          <div class="p-3 rounded-lg shadow-xl border border-gray-200 bg-white">
+            <!-- 图片预览区:悬停 file_type 为"图片"的文件按钮时显示。
+                 横向布局:左图片 + 右信息块(大小 / 尺寸 / 格式)。
+                 显隐由脚本切换 hidden 类(移除后 flex 类生效成为弹性容器);
+                 图片/信息块的尺寸用内联 style 写死,不依赖 Tailwind 任意值类,
+                 避免信息块被图片挤成 0 宽而看不见。 -->
+            <div id="check-history-preview" class="flex mb-2"
+                 style="height:8rem; align-items:flex-start; gap:12px;">
+              <img id="check-history-preview-img" alt="预览"
+                   class="rounded border border-gray-200"
+                   style="max-height:8rem; width:55%; flex-shrink:0; object-fit:contain; visibility:hidden;">
+              <!-- 信息块内容由脚本 renderPreviewMeta 填充 -->
+              <div id="check-history-preview-meta"
+                   class="text-xs text-gray-700"
+                   style="flex:1 1 0%; min-width:0; font-size:12px; line-height:1.6; color:#374151; word-break:break-all;"></div>
+            </div>
+            <div class="grid grid-cols-2 gap-3">
+              <div>
+                <div class="text-xs font-medium text-gray-500 mb-1.5">全部文件</div>
+                <div id="check-history-whole" class="flex flex-col gap-1" style="max-height:178px; overflow-y:auto;"></div>
+              </div>
+              <div>
+                <div class="text-xs font-medium text-gray-500 mb-1.5">当前任务文件</div>
+                <div id="check-history-task" class="flex flex-col gap-1" style="max-height:178px; overflow-y:auto;"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <!-- 隐藏的原生文件选择框:每次点 + 都重置 value,保证选同一文件也能再次触发 change -->
+      <input type="file" id="check-file-input" class="hidden">
+
+      <!-- 看不懂按钮 + 右侧弹窗
+           - 启用规则:下方结果列表(#check-list)有内容才启用,空列表时禁用。
+             具体判定见脚本中的 updateConfusedEnabled。
+           - 点击:调 /recommend_advice,advice_command="技术修改建议分析"。
+             请求体其它字段与「确定」一致(含输入框+文件链接拼接)。
+           - 弹窗用 fixed 定位浮在按钮右侧、可覆盖到 iframe 上(脱离 #left-pane
+             的 overflow 裁切);位置由脚本动态计算。 -->
+      <div id="check-confused-wrap" class="relative">
+        <button id="check-confused-btn" type="button" disabled
+                class="px-4 py-2 bg-amber-500 text-white text-sm rounded
+                       hover:bg-amber-700 transition-colors whitespace-nowrap
+                       disabled:bg-gray-300 disabled:cursor-not-allowed">看不懂</button>
+
+        <!-- 弹窗:默认 hidden,位置由脚本 positionConfusedPopover 动态计算。
+             注意:display 不能写在内联 style 里,否则会盖过 Tailwind .hidden
+             的 display:none,导致 closePopover() 无法真正隐藏弹窗。
+             这里用 class "flex flex-col" 控制纵向布局,"hidden" 控制显隐;
+             移除 hidden 时 flex 自动生效成为弹性容器。 -->
+        <div id="check-confused-popover"
+             class="hidden flex flex-col rounded-lg shadow-xl border border-gray-200 bg-white"
+             style="position:fixed; z-index:9999; width:28rem; max-height:60vh;">
+          <!-- 头部 -->
+          <div class="flex items-center justify-between px-3 py-2 border-b border-gray-200"
+               style="flex-shrink:0;">
+            <div class="text-sm font-medium text-gray-800">解释说明</div>
+            <button id="check-confused-close" type="button"
+                    class="text-gray-400 hover:text-gray-600 text-lg leading-none">&times;</button>
+          </div>
+          <!-- 文本框:展示接口返回内容(markdown 渲染),超出滚动。
+               markdown-body:与其他区块的 markdown 样式统一。 -->
+          <div id="check-confused-text"
+               class="markdown-body px-3 py-2"
+               style="flex:1; min-height:0; overflow-y:auto;">
+            <span class="text-gray-400">点击「看不懂」获取解释</span>
+          </div>
+        </div>
+      </div>
+    </div>
+    <!-- 已上传文件标签区:点击"确定"时这些文件的 url 会拼到输入框内容之后。
+         默认 hidden,有文件时由脚本显示。flex-wrap 让多个标签并排+换行。 -->
+    <div id="check-uploaded-files" class="hidden flex flex-wrap gap-2 mb-2"></div>
+    <!-- 结果按钮列表 -->
+    <div id="check-list"
+         class="bg-white rounded border border-gray-200 p-4 flex flex-col gap-2"
+         style="min-height: 120px;">
+      <div class="text-sm text-gray-400">输入内容后点击"确定"获取</div>
+    </div>
+  </div>
+</div>
+
+<script>
+  // "问题和技术分析" 区块的事件绑定
+  // 走 /recommend_advice + advice_command="技术修改建议"
+  document.addEventListener('DOMContentLoaded', () => {
+    const checkListEl     = document.getElementById('check-list');
+    const checkInputEl    = document.getElementById('check-query-input');
+    const checkConfirmBtn = document.getElementById('check-confirm-btn');
+
+    // 输入框历史下拉(最多 5 条,LRU 去重)
+    const checkHistory = window.createInputHistory(
+      checkInputEl,
+      document.getElementById('check-history'),
+      'check'
+    );
+
+    // 输入框 200 字限制 + 计数器
+    window.initCharLimit(checkInputEl, 200,
+      document.getElementById('check-counter'));
+
+    // ---- 缓存上一次的输入框文本 + 结果选项 ----
+    // 刷新页面后回填,避免用户上次输入和拉到的检查选项丢失。
+    // 必须在下方「看不懂」按钮的 updateConfusedEnabled() 初始判定之前执行,
+    // 这样回填出结果选项后,「看不懂」按钮能据此正确启用。
+    window.bindInputCache(checkInputEl, 'check');
+    // 选项右侧「简化 / 极端」动作配置:两者逻辑一致,仅 advice_command/voicefrom/配色不同。
+    //   buildBaseContend 提供原有 advice_contend 拼接,动作在其后追加方案文本;
+    //   cacheKey 让变换结果写回缓存、刷新后保留。
+    const checkSimplifyConfig = {
+      buildBaseContend: buildAdviceContend,
+      cacheKey: 'check',
+      actions: [
+        // 三个动作统一用默认黄色(amber)样式,均不单独指定 className
+        { label: '简化修改', adviceCommand: '简化修改', component: 'check_simplify_btn',
+          tooltip: '当前方案较复杂,一次性修改易出错。将其拆分为分步实现,并输出第一步的修改方案。' },
+        // 极端:位于简化按钮下方
+        { label: '极端修改', adviceCommand: '极端修改', component: 'check_extreme_btn',
+          tooltip: '多次修改仍未生效时,将方案极端化处理以放大改动效果,便于观察与定位问题。' },
+        // 失败:位于极端按钮下方
+        { label: '处理失败', adviceCommand: '处理失败', component: 'check_fail_btn',
+          tooltip: '上次修改未成功,进一步调整方案。' },
+        // 过程:弹窗模式(类似看不懂,在右侧弹窗展示返回文本),位于失败按钮下方
+        { label: '分析过程', adviceCommand: '分析过程', component: 'check_process_btn',
+          popup: true, popupTitle: '处理过程',
+          tooltip: '如果持续不能解决问题,手动检查历史处理过程是否有问题。' }
+      ]
+    };
+    window.restoreSectionOptions(checkListEl, 'check', '检查', checkSimplifyConfig);
+
+    // ---- 聚焦撑高 ----
+    // textarea 默认单行高(38px,与同行按钮 py-2 齐平),聚焦撑到 100px 方便输入。
+    // 失焦时:有内容保持 100px(避免缩回挡住已输入文本),空才回 38px。
+    // 本区「确定」成功后不清空输入框,无需像底部那样监听 input 事件。
+    checkInputEl.addEventListener('focus', () => { checkInputEl.style.height = '100px'; });
+    checkInputEl.addEventListener('blur', () => {
+      if (!checkInputEl.value.trim()) checkInputEl.style.height = '38px';
+    });
+
+    // ---- 本区块独立的文件上传模块 ----
+    // 复用 common.ejs 的 initFileUpload 工厂,传入 check- 前缀的一套 id,
+    // 得到与底部加号互相独立的上传组件(各自维护自己的文件列表)。
+    // 拼接逻辑(buildLinkBlock)与底部加号完全一致;唯一区别是拼好的
+    // 内容作为本区块发往后端的"用户输入内容"字段(advice_contend)。
+    const checkFileUpload = window.initFileUpload({
+      uploadBtnId:         'check-upload-btn',
+      fileInputId:         'check-file-input',
+      uploadedFilesId:     'check-uploaded-files',
+      uploadWrapId:        'check-upload-wrap',
+      uploadHistoryId:     'check-upload-history',
+      historyWholeId:      'check-history-whole',
+      historyTaskId:       'check-history-task',
+      historyPreviewId:    'check-history-preview',
+      historyPreviewImgId: 'check-history-preview-img',
+      historyPreviewMetaId:'check-history-preview-meta',
+      // inputId:本区输入框 id。粘贴截图上传监听挂在它上面;
+      // 不传会回退到默认 new_query,导致粘贴监听挂错框。
+      inputId:             'check-query-input',
+      // floating:用 fixed 定位浮动弹窗,左边框对齐加号按钮,
+      // 脱离 #left-pane 的 overflow 裁切,可覆盖到右侧 iframe 上。
+      floating:            true,
+      // voicefrom 组件名:检查区上传
+      component:           'check_upload_btn'
+    });
+
+    /**
+     * 触发"问题和技术分析"列表拉取。adviceContend 可空。
+     * 挂到 window 上(window.triggerCheckAnalysis),供日志弹窗的「日志-分析问题」
+     * 按钮调用——它需要把"日志内容"作为 adviceContend 触发本区的检查流程。
+     */
+    function fetchCheckList(adviceContend) {
+      return window.fetchAndRenderRecommend({
+        containerEl: checkListEl,
+        displayPrefix: '检查',
+        adviceContend: adviceContend,
+        adviceCommand: '技术修改建议',
+        // 命令行显示的命令名,与区块功能名一致
+        commandName: '问题和技术分析',
+        // voicefrom 组件名:检查区(问题和技术分析)触发
+        component: 'check_btn',
+        // 结果选项缓存 key:成功拉取后写入,刷新后回填
+        cacheKey: 'check',
+        // 每个选项右侧的「简化 / 极端」动作(配置见上方 checkSimplifyConfig)
+        simplify: checkSimplifyConfig
+      });
+    }
+    window.triggerCheckAnalysis = fetchCheckList;
+
+    // 用区内输入框的内容触发拉取,允许空值。
+    // 若有已上传文件,把文件链接块拼到输入框文本之后一起发送——
+    // 拼接逻辑与底部「修改需求」一致:输入框原文在前,链接块在后;
+    // 拼接只在点击这一刻在内存里做,不写回输入框,不影响 200 字限制。
+
+    /**
+     * 拼接当次请求的 advice_contend:
+     *   输入框文本 + (可选)文件链接块 + (可选)"以下是页面输出日志:"+ 日志文本。
+     * 三段中后两段在为空时不会出现。供「确定」和「看不懂」两个按钮共用,
+     * 确保它们走完全相同的 advice_contend 构造规则。
+     */
+    function buildAdviceContend() {
+      const val = checkInputEl.value.trim();
+      let contend = val;
+      if (checkFileUpload.hasFiles()) {
+        const linkBlock = checkFileUpload.buildLinkBlock();
+        contend = val ? `${val}\n${linkBlock}` : linkBlock;
+      }
+      // 自动附加页面日志:iframe 日志缓冲非空时,把当前所有日志作为
+      // "环境上下文"拼到末尾。空缓冲不附,避免无意义的空段。
+      const collector = window.iframeLogCollector;
+      if (collector && typeof collector.getFormattedText === 'function') {
+        const logText = collector.getFormattedText();
+        if (logText) {
+          contend = contend
+            ? `${contend}\n\n以下是页面输出日志:\n${logText}`
+            : `以下是页面输出日志:\n${logText}`;
+        }
+      }
+      return contend;
+    }
+
+    function triggerCheck() {
+      const val = checkInputEl.value.trim();
+      checkHistory.record(val); // 只把用户手打内容入历史,不含链接块/日志
+      // finalContend 作为 advice_contend(该区块的用户输入内容字段)发出
+      fetchCheckList(buildAdviceContend());
+    }
+
+    checkConfirmBtn.addEventListener('click', triggerCheck);
+    // 回车提交已停用:统一只通过点击确定按钮提交。
+
+    // ============================================================
+    // 「看不懂」按钮 + 解释弹窗
+    //   - 启用规则:#check-list 有真实结果按钮(<button>)时启用,
+    //     否则禁用("加载中…"、占位提示等非按钮节点不计)。
+    //     用 MutationObserver 监听列表子节点变化自动同步。
+    //   - 点击:调 /recommend_advice,advice_command="技术修改建议分析",
+    //     其余字段与「确定」一致(含输入框+文件链接拼接,走命令行生命周期)。
+    //     返回的 result 文本直接展示到弹窗的 #check-confused-text。
+    //   - 弹窗 fixed 定位:按钮右侧展开,脱离 #left-pane 的 overflow 裁切,
+    //     可覆盖到右侧 iframe 上;贴近视口边缘时自动收缩(见 positionPopover)。
+    // ============================================================
+    const confusedBtn   = document.getElementById('check-confused-btn');
+    const confusedWrap  = document.getElementById('check-confused-wrap');
+    const confusedPop   = document.getElementById('check-confused-popover');
+    const confusedTextEl= document.getElementById('check-confused-text');
+    const confusedClose = document.getElementById('check-confused-close');
+
+    if (confusedBtn && confusedPop) {
+      // 上次请求用过的 advice_contend、对应返回的结果文本,以及当时的列表版本号。
+      // 用于判定:再次点「看不懂」时,若 advice_contend 与上次完全一致 *且*
+      // 下方结果列表没变(版本号一致),直接复用 lastResultText 填弹窗,
+      // 不重复发请求。任一变化都重新请求:
+      //   - 改了输入文字或文件 -> advice_contend 变
+      //   - 重新点了「确定」拉到新结果 -> listVersion 变(由下方 observer bump)
+      // 仅在请求成功且拿到非空文本时才缓存;失败/无内容不缓存,下次会重试。
+      let lastAdviceContend = null;
+      let lastResultText    = '';
+      let lastListVersion   = -1;
+      let listVersion       = 0; // 每次列表 childList 变化 +1
+
+      /**
+       * 根据 #check-list 当前内容启用/禁用按钮。
+       * 单向规则:
+       *   - 列表为空 -> 必须 disabled(强制纠正)
+       *   - 列表非空 -> 允许启用,但不主动启用(让 setControlsDisabled 在
+       *     请求期间继续掌控临时禁用)。只有当按钮当前被 enabled、列表又变空
+       *     时才把它 disable;反之列表非空时按钮的 disabled 状态交给请求生命
+       *     周期决定。
+       * 仅在不一致时才写,避免下面的 disabled-observer 触发循环。
+       */
+      function updateConfusedEnabled() {
+        const hasResults = checkListEl.querySelector('button') !== null;
+        if (!hasResults && !confusedBtn.disabled) {
+          // 列表空但按钮被错误启用 -> 禁用
+          confusedBtn.disabled = true;
+        } else if (hasResults && confusedBtn.disabled &&
+                   !confusedBtn.dataset.busy) {
+          // 列表非空、且当前不在请求中 -> 启用。data-busy 是请求期间的标记,
+          // 防止 setControlsDisabled(true) 后被本逻辑反向解禁。
+          confusedBtn.disabled = false;
+        }
+      }
+      updateConfusedEnabled();
+      // 列表变化:确定按钮拉新结果、清空、重渲染都会触发同步。
+      // 同时 bump 版本号:用于缓存命中判断 —— 列表变了就让缓存失效。
+      new MutationObserver(() => {
+        listVersion++;
+        updateConfusedEnabled();
+      }).observe(checkListEl, { childList: true, subtree: false });
+      // 按钮 disabled 变化:setControlsDisabled(false) 会无条件解禁,
+      // 这里再按列表状态纠正(列表空时撤销错误启用)。
+      new MutationObserver(updateConfusedEnabled)
+        .observe(confusedBtn, { attributes: true, attributeFilter: ['disabled'] });
+
+      /** 把弹窗 fixed 定位到按钮右侧;视口右侧空间不够时改贴视口右边。 */
+      function positionPopover() {
+        const r = confusedBtn.getBoundingClientRect();
+        const GAP = 8, MARGIN = 8;
+        const popW = confusedPop.offsetWidth;
+        // 弹窗左边正常贴按钮右边 + 间距
+        let left = r.right + GAP;
+        // 右侧放不下:贴视口右边,避免溢出
+        if (left + popW + MARGIN > window.innerWidth) {
+          left = Math.max(MARGIN, window.innerWidth - popW - MARGIN);
+        }
+        confusedPop.style.left = `${left}px`;
+        // 顶边对齐按钮顶边;贴视口底边时自动上移
+        const popH = confusedPop.offsetHeight;
+        let top = r.top;
+        if (top + popH + MARGIN > window.innerHeight) {
+          top = Math.max(MARGIN, window.innerHeight - popH - MARGIN);
+        }
+        confusedPop.style.top = `${top}px`;
+      }
+
+      function openPopover()  { confusedPop.classList.remove('hidden'); positionPopover(); }
+      function closePopover() { confusedPop.classList.add('hidden'); }
+      function isPopoverOpen(){ return !confusedPop.classList.contains('hidden'); }
+
+      if (confusedClose) confusedClose.addEventListener('click', closePopover);
+      // 点弹窗外部关闭(按钮内的点击不算"外部")
+      document.addEventListener('click', (e) => {
+        if (!isPopoverOpen()) return;
+        if (confusedWrap.contains(e.target) || confusedPop.contains(e.target)) return;
+        closePopover();
+      });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && isPopoverOpen()) closePopover();
+      });
+
+      /**
+       * 点击「看不懂」:调 /recommend_advice 取解释文本。
+       * 请求体复用「确定」的输入拼接逻辑,只把 advice_command 改为「技术修改建议分析」。
+       * 走完整命令行生命周期。
+       */
+      async function triggerConfused() {
+        if (confusedBtn.disabled) return;
+
+        // 复用 triggerCheck 的同一拼接规则(输入框 + 文件链接块 + 日志),
+        // 保证两按钮发给后端的 advice_contend 完全一致,差异仅在 advice_command。
+        const adviceContend = buildAdviceContend();
+
+        // 缓存命中:advice_contend 与上次一致、且列表自上次请求后没变、
+        // 且上次结果非空 -> 不发请求,直接展示。
+        // lastAdviceContend === null 表示从未成功请求过,不算命中。
+        if (lastAdviceContend !== null
+            && adviceContend === lastAdviceContend
+            && listVersion === lastListVersion
+            && lastResultText) {
+          openPopover();
+          window.renderMarkdown(confusedTextEl, lastResultText);
+          return;
+        }
+
+        // 弹窗先开,文本框置为"加载中"
+        openPopover();
+        confusedTextEl.innerHTML = '<span class="text-gray-400">加载中…</span>';
+
+        // 命令行生命周期
+        const lastCommand = window.lastCommand;
+        const startedAt = performance.now();
+        lastCommand.name = '看不懂';
+        lastCommand.time = window.formatTime();
+        lastCommand.duration = '';
+        lastCommand.status = 'pending';
+        lastCommand.msg = '运行中…';
+        window.updateLastCommandInfo();
+        window.setControlsDisabled(true);
+        // 打 busy 标记:setControlsDisabled 期间禁用 disabled-observer 的
+        // "列表非空 -> 自动启用"分支,防止把请求中临时禁用的按钮反向解禁。
+        confusedBtn.dataset.busy = '1';
+
+        try {
+          // newest_prd 取自需求 Markdown(与 fetchAndRenderRecommend 一致)
+          const queryMd = document.getElementById('query-markdown');
+          const newestPrd = (queryMd && queryMd.dataset.rawMarkdown) != null
+            ? queryMd.dataset.rawMarkdown
+            : (queryMd ? (queryMd.textContent || '').trim() : '');
+          const res = await fetch(`${window.API_BASE}/recommend_advice`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              // voicefrom:问题和技术分析区「看不懂」按钮对应位置
+              voicefrom: 'pcweb.producer.check_confused_btn',
+              task_name: window.taskName,
+              newest_prd: newestPrd,
+              advice_contend: adviceContend || '',
+              advice_command: '技术修改建议分析'
+            })
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const resp = await res.json();
+          if (resp.code !== 0) throw new Error(resp.message || `业务错误 code=${resp.code}`);
+
+          // 说明文本在 data.result(与列表接口同结构);
+          // 兼容旧结构:data 直接是字符串/对象/JSON 字符串
+          let rawResult;
+          if (resp.data && typeof resp.data === 'object' && resp.data.result !== undefined) {
+            rawResult = resp.data.result;
+          } else {
+            rawResult = resp.data;
+          }
+          // rawResult 可能是字符串或对象;字符串先尝试 JSON parse,失败就当纯文本
+          let text = '';
+          if (typeof rawResult === 'string') {
+            try {
+              const parsed = JSON.parse(rawResult);
+              text = typeof parsed === 'string' ? parsed : JSON.stringify(parsed, null, 2);
+            } catch (e) {
+              text = rawResult;
+            }
+          } else {
+            text = rawResult == null ? '' : JSON.stringify(rawResult, null, 2);
+          }
+          const finalText = text || '(无内容)';
+          // 用 markdown 渲染:接口返回内容里包含列表/代码块/标题等结构时
+          // 能正确排版,而非展示原始 markdown 语法。
+          if (text) {
+            window.renderMarkdown(confusedTextEl, finalText);
+          } else {
+            confusedTextEl.textContent = finalText;
+          }
+          // 仅缓存"非空真实内容"的结果。"(无内容)"占位不缓存,
+          // 下次同样的输入仍然会重试,避免被无效结果卡住。
+          if (text) {
+            lastAdviceContend = adviceContend;
+            lastResultText = text;
+            lastListVersion = listVersion;
+          }
+          lastCommand.status = 'success';
+          lastCommand.msg = '执行成功';
+        } catch (err) {
+          console.error('看不懂请求失败:', err);
+          confusedTextEl.innerHTML = '<span class="text-red-500">加载失败</span>';
+          lastCommand.status = 'error';
+          lastCommand.msg = '执行失败';
+        } finally {
+          lastCommand.duration = window.formatDuration(performance.now() - startedAt);
+          window.updateLastCommandInfo();
+          window.saveLastCommand();
+          delete confusedBtn.dataset.busy;
+          window.setControlsDisabled(false);
+          // setControlsDisabled(false) 会把本按钮一并解禁,observer 会按
+          // 列表状态纠正(列表空时撤销错误启用);清完 busy 后再调用
+          // setControlsDisabled,observer 能正确按列表状态评估。
+          updateConfusedEnabled();
+          // 内容变化后重定位一次(高度可能改变)
+          if (isPopoverOpen()) positionPopover();
+        }
+      }
+      confusedBtn.addEventListener('click', triggerConfused);
+    }
+  });
+</script>

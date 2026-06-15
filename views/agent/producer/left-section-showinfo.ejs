@@ -1,0 +1,15 @@
+<!-- 生成结果分析:只读展示。
+     数据来自 /agent/api/fun 接口返回的 html_show_info 字段(Markdown 格式)。
+     除首屏外,callDelaySay 在"修改需求"成功后也会用接口返回的 html_show_info
+     刷新这里,所以容器 id 必须保持稳定。 -->
+<div class="section flex flex-col" data-section="showinfo" style="flex-shrink: 0;">
+  <h3 class="section-header text-lg font-semibold mb-2 flex items-center gap-2 cursor-pointer select-none">
+    <span class="section-arrow inline-block transition-transform">▼</span>
+    <span>生成结果分析</span>
+  </h3>
+  <div class="section-body">
+    <div id="showinfo-markdown"
+         class="markdown-body bg-white rounded border border-gray-200 p-4"
+         style="min-height: 120px;"></div>
+  </div>
+</div>

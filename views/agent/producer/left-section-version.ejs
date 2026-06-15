@@ -1,0 +1,45 @@
+<!-- 版本信息块:
+     数据来自 fun 接口的 version_info 字段,描述上一次修改版本改了什么。
+     - 不是 section(没 .section class):不可折叠,折叠了等于隐藏历史
+     - 默认 hidden,initPageData 中只在 version_info 非空时展示
+     - 蓝色调:介于红色告警(error_info)和灰色 hint 之间的中间层级,
+       表达"这是有用的历史信息,但不紧急" -->
+<div id="version-info-block"
+     class="hidden flex items-start gap-2 p-3 rounded border-l-2 border-blue-300 bg-blue-50 text-sm text-blue-800"
+     style="flex-shrink: 0;">
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"
+       stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+       width="14" height="14" class="flex-shrink-0 mt-0.5">
+    <circle cx="12" cy="12" r="10"></circle>
+    <polyline points="12 6 12 12 16 14"></polyline>
+  </svg>
+  <div class="flex-1 min-w-0">
+    <div class="font-medium mb-0.5 text-xs text-blue-600 uppercase tracking-wide">上次修改</div>
+    <!-- 用 whitespace-pre-wrap 让后端返回的换行能正常显示 -->
+    <div id="version-info-content" class="leading-snug" style="white-space: pre-wrap; word-break: break-word;"></div>
+  </div>
+</div>
+
+<script>
+  /**
+   * 渲染"上次修改"版本信息块。
+   *   - 非空字符串才显示,其他情况(空/null/undefined/非字符串)隐藏整块
+   *   - 走 textContent 防 XSS,CSS white-space:pre-wrap 处理换行
+   * 挂到 window 上由 common.ejs 的 initPageData 调用。
+   *
+   * @param {string} info  fun 接口返回的 version_info 字段
+   */
+  window.renderVersionInfo = function (info) {
+    const versionInfoBlock   = document.getElementById('version-info-block');
+    const versionInfoContent = document.getElementById('version-info-content');
+    if (!versionInfoBlock || !versionInfoContent) return;
+    const text = (typeof info === 'string') ? info.trim() : '';
+    if (text) {
+      versionInfoContent.textContent = text;
+      versionInfoBlock.classList.remove('hidden');
+    } else {
+      versionInfoContent.textContent = '';
+      versionInfoBlock.classList.add('hidden');
+    }
+  };
+</script>

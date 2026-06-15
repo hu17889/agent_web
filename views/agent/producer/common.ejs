@@ -1,0 +1,2948 @@
+<script>
+  // ============================================================
+  // common.ejs:通用方法集合
+  //   所有变量与函数挂在 window 上,供各子 ejs 模块跨文件调用。
+  //   按 IIFE 包裹,避免污染 task_name 之外的全局命名。
+  // ============================================================
+  (function () {
+
+    // ============================================================
+    // 模块 0:常量与全局配置
+    //   - 后端接口地址、localStorage 命名空间、各类阈值
+    //   - 集中放在最顶部,改环境/调参数只需要动这一段
+    // ============================================================
+
+    // 由后端模板引擎(EJS)渲染时替换的任务名。
+    // 挂到 window 上,各子模块都能直接读 window.taskName。
+    window.taskName = '<%= task_name %>';
+
+    // ---- 用户标识 uid ----
+    // 所有后端接口都需要带 uid。由后端在 res.render 时通过模板变量传入
+    // (见路由处理:res.render('agent/producer', { uid, task_name, ... }))。
+    // 取到后挂到 window.uid,通过下面的 fetch 包装统一注入到每个 API 请求,
+    // 避免在 90+ 个调用点逐个手动加。
+    window.uid = '<%= typeof uid !== "undefined" ? uid : "" %>';
+
+    // 后端接口基础 URL。
+    // 用相对路径(以 / 开头),浏览器自动用当前页面的 origin 拼成完整 URL。
+    // 好处:
+    //   1. 同源请求,不触发 CORS preflight
+    //   2. 切换环境(IP、域名、HTTPS、反向代理)不需要改代码
+    //   3. 避免 HTTPS 页面 → HTTP 接口的混合内容拦截
+    // 前提:页面和接口部署在同一个 origin。
+    window.API_BASE = '/agent/api';
+
+    // ---- fetch 包装:自动给"自家 API 请求"的 URL 附加 uid 参数 ----
+    // 策略:猴补丁 window.fetch,只对 url 匹配 API_BASE 的请求做处理,
+    // 把 uid 统一作为 URL query 参数附上(不区分 method 和 body 类型)。
+    // 这样后端只需从 query 取 uid,处理逻辑跟 GET/POST/FormData 解耦。
+    // 设计要点:
+    //   - 不动 iframe 内的 fetch(iframe 有独立 window,猴补丁不跨界);
+    //   - 不动第三方 / 跨域 fetch(只匹配自家 API_BASE 前缀);
+    //   - uid 已存在时不重复添加,避免冲突。
+    (function patchFetchWithUid() {
+      const _fetch = window.fetch.bind(window);
+      window.fetch = function (input, init) {
+        const uid = window.uid;
+        if (!uid) return _fetch(input, init); // 没 uid 就跳过,行为同原 fetch
+
+        // 解析 url:input 可能是 string 或 Request 对象
+        let url = typeof input === 'string' ? input
+                : (input && input.url) ? input.url
+                : '';
+        // 只对自家 API 请求注入,放过第三方和外部链接
+        const isOurApi = url.indexOf(window.API_BASE) === 0
+                      || url.indexOf(window.location.origin + window.API_BASE) === 0;
+        if (!isOurApi) return _fetch(input, init);
+
+        // uid 已存在则不重复添加(避免和调用方手动加的冲突)
+        if (!/[?&]uid=/.test(url)) {
+          url = url + (url.indexOf('?') >= 0 ? '&' : '?')
+                    + 'uid=' + encodeURIComponent(uid);
+        }
+        // input 是 Request 对象时也用修改后的 url(string)重发,init 沿用
+        return _fetch(url, init);
+      };
+    })();
+
+    // delay_say 请求里的 target_type:由 /fun 接口返回值填充(见 initPageData)。
+    // 这里先给默认值 'app',避免 initPageData 完成前或请求失败时取到 undefined。
+    window.targetType = 'app';
+
+    // 整个页面在 localStorage 上的所有 key 都加这个前缀。
+    // 1) 与 iframe 内嵌页面(用户生成的 HTML)共用同一个 origin 的 localStorage,
+    //    不加前缀会撞 key 互相覆盖。
+    // 2) 多个 agent_producer 相关的工具页统一前缀,便于排查/清理。
+    window.STORAGE_PREFIX = 'agent_producer:';
+
+    // 各类 localStorage key(每个 task_name 独立的命令记录单独拼一份)
+    window.LAST_CMD_KEY            = `${window.STORAGE_PREFIX}lastCommand:${window.taskName}`;
+    window.COLLAPSED_SECTIONS_KEY  = `${window.STORAGE_PREFIX}collapsedSections`;
+    window.RESIZER_RATIO_KEY       = `${window.STORAGE_PREFIX}leftPaneRatio`;
+
+    // 输入框历史下拉:每个输入框最多保留几条记录
+    window.INPUT_HISTORY_LIMIT = 10;
+
+
+    // ============================================================
+    // 模块 2:通用工具函数
+    //   纯函数 / 与业务无关的小工具,可以被多个模块引用。
+    //   包含:Markdown 渲染、时间格式化、剪贴板、SVG 图标、复制按钮、控件禁用等
+    // ============================================================
+
+    // ---- 2.1 Markdown 渲染 ----
+    // gfm: 启用 GitHub Flavored Markdown(表格、删除线等)
+    // breaks: 把单个换行也渲染为 <br>,更符合直觉
+    // headerIds / mangle: 关掉自动给标题加 id 和邮箱混淆,避免警告
+    marked.setOptions({ gfm: true, breaks: true, headerIds: false, mangle: false });
+
+    /**
+     * 把 Markdown 字符串渲染到指定容器,同时把原文存到 dataset 上,
+     * 方便"复制 Markdown 原文"按钮直接取用。
+     * @param {HTMLElement} el      目标容器
+     * @param {string}      content Markdown 原文,为空时显示占位文字
+     */
+    window.renderMarkdown = function (el, content) {
+      if (!el) return;
+      const text = content || '暂无内容';
+      el.dataset.rawMarkdown = text;
+      el.innerHTML = marked.parse(text);
+    };
+
+    // ---- 2.2 时间/时长格式化 ----
+
+    /**
+     * 格式化时间为中文本地化字符串,例如 "2026/5/12 上午10:00:00"
+     */
+    window.formatTime = function (date = new Date()) {
+      return date.toLocaleString('zh-CN');
+    };
+
+    /**
+     * 把毫秒数格式化为人类可读的时长字符串。
+     *  < 1s   -> "853ms"
+     *  < 60s  -> "12.3s"
+     *  >= 60s -> "2m 5s"
+     */
+    window.formatDuration = function (ms) {
+      if (!Number.isFinite(ms) || ms < 0) return '';
+      if (ms < 1000) return `${Math.round(ms)}ms`;
+      if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+      const totalSec = Math.round(ms / 1000);
+      const m = Math.floor(totalSec / 60);
+      const s = totalSec % 60;
+      return `${m}m ${s}s`;
+    };
+
+    // ---- 2.3 键盘事件辅助 ----
+
+    /**
+     * 给输入框绑定回车键 = 执行某个动作。
+     * 已停用:页面统一去除"输入框回车自动点按钮"的逻辑,所有提交走鼠标点击。
+     * 保留空实现仅为兼容调用方,无需改各处调用点;handler 不会被回车触发。
+     */
+    window.bindEnterKey = function (/* inputEl, handler */) {
+      // 故意留空:不再绑定 keydown,回车不响应。
+    };
+
+    // ---- 2.4 剪贴板 ----
+
+    /**
+     * 把文本写入剪贴板。
+     * 优先用 navigator.clipboard(异步、需要 https 或 localhost)。
+     * 失败时回退到 document.execCommand('copy') —— 老 API,但兼容性广(IE9+/任意 http)。
+     */
+    window.copyToClipboard = async function (text) {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+        return;
+      }
+      // 回退方案:临时 textarea + execCommand
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px'; // 移出视野,避免页面滚动
+      ta.style.top = '0';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      try {
+        const ok = document.execCommand('copy');
+        if (!ok) throw new Error('execCommand returned false');
+      } finally {
+        document.body.removeChild(ta);
+      }
+    };
+
+    // ---- 2.5 复制按钮(图标 + 反馈) ----
+
+    // 复制按钮的两种状态图标,定义一次复用
+    window.COPY_ICON_SVG = `
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"
+           stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+           width="14" height="14">
+        <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+        <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+      </svg>`;
+    window.COPY_DONE_ICON_SVG = `
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"
+           stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"
+           width="14" height="14">
+        <polyline points="20 6 9 17 4 12"></polyline>
+      </svg>`;
+
+    /**
+     * 给一个已有的复制按钮元素绑定点击行为:
+     *   - 点击复制 getText() 返回的文本
+     *   - 复制成功后图标短暂切换为对勾,1.2 秒后还原
+     *   - 阻止事件冒泡,避免触发祖先元素(如可折叠 header)的点击
+     * @param {HTMLElement} btn        按钮元素
+     * @param {Function}    getText    返回要复制文本的函数
+     */
+    window.bindCopyButton = function (btn, getText) {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        const text = (getText() || '').toString();
+        if (!text.trim()) return;
+        try {
+          await window.copyToClipboard(text);
+          btn.innerHTML = window.COPY_DONE_ICON_SVG;
+          btn.classList.add('text-green-600');
+          btn.classList.remove('text-indigo-500');
+          setTimeout(() => {
+            btn.innerHTML = window.COPY_ICON_SVG;
+            btn.classList.remove('text-green-600');
+            btn.classList.add('text-indigo-500');
+          }, 1200);
+        } catch (err) {
+          console.error('复制失败:', err);
+        }
+      });
+    };
+
+    /**
+     * 动态创建一个复制图标按钮(用于推荐/检查列表的每一行)。
+     * 内部调用 bindCopyButton 完成行为绑定。
+     */
+    window.createCopyButton = function (text) {
+      const btn = document.createElement('button');
+      btn.className = 'copy-btn flex-shrink-0 self-stretch px-2 rounded border border-indigo-200 text-indigo-500 hover:bg-indigo-100 transition-colors flex items-center justify-center';
+      btn.innerHTML = window.COPY_ICON_SVG;
+      btn.title = '复制';
+      btn.setAttribute('aria-label', '复制');
+      btn.type = 'button';
+      window.bindCopyButton(btn, () => text);
+      return btn;
+    };
+
+    /**
+     * 文字版复制按钮(用于「问题和技术分析」区每行右侧)。
+     * 与图标版 createCopyButton 的区别:显示纯文字「复制」,成功反馈也用文字「已复制」。
+     * 宽度上限约 4 个中文字(w-16),文字超出自动换行。
+     * @param {Function} getText 返回要复制文本的函数(动态取最新文本,简化后能同步)
+     */
+    window.createCopyTextButton = function (getText) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = '复制';
+      btn.title = '复制';
+      btn.setAttribute('aria-label', '复制');
+      // w-16:宽度上限约 4 个中文字;whitespace-normal + break-all:超出换行
+      btn.className = 'copy-btn w-16 px-1 py-1 rounded border border-indigo-200 text-indigo-500 hover:bg-indigo-100 transition-colors text-xs leading-tight text-center whitespace-normal break-all';
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        const raw = (typeof getText === 'function' ? getText() : getText);
+        const str = (raw == null ? '' : raw).toString();
+        if (!str.trim()) return;
+        try {
+          await window.copyToClipboard(str);
+          btn.textContent = '已复制';
+          btn.classList.add('text-green-600');
+          btn.classList.remove('text-indigo-500');
+          setTimeout(() => {
+            btn.textContent = '复制';
+            btn.classList.remove('text-green-600');
+            btn.classList.add('text-indigo-500');
+          }, 1200);
+        } catch (err) {
+          console.error('复制失败:', err);
+        }
+      });
+      return btn;
+    };
+
+    // ---- 2.5b 浮动提示框(放元素右侧,不被左栏 overflow 裁剪/iframe 覆盖) ----
+
+    /**
+     * 浮动提示框(单例):fixed 定位 + 高 z-index。
+     * 用 fixed 而非 absolute 的原因:简化/极端等按钮在左栏可滚动列表里,
+     * absolute 提示会被列表的 overflow 裁掉,朝右还会被右侧 iframe 覆盖。
+     * fixed + z-[9999](低于全屏模态 10000、高于 iframe 与普通内容)可避免这两点。
+     */
+    function ensureFloatingTooltip() {
+      let tip = document.getElementById('floating-tooltip');
+      if (!tip) {
+        tip = document.createElement('div');
+        tip.id = 'floating-tooltip';
+        tip.className = 'fixed z-[9999] hidden w-72 px-3 py-2 rounded-md shadow-lg bg-gray-800 text-white text-xs leading-relaxed text-left pointer-events-none';
+        // 左侧小箭头:指向触发按钮(放在提示框左外侧)
+        const arrow = document.createElement('span');
+        arrow.className = 'absolute right-full top-1/2 -translate-y-1/2 w-0 h-0 border-t-4 border-b-4 border-r-4 border-t-transparent border-b-transparent border-r-gray-800';
+        // 文本节点单独放一个 span,设文案时不动箭头
+        const txt = document.createElement('span');
+        txt.className = 'tip-text';
+        tip.appendChild(arrow);
+        tip.appendChild(txt);
+        document.body.appendChild(tip);
+      }
+      return tip;
+    }
+
+    /**
+     * 给元素绑定 hover 浮动提示,显示在元素右侧、垂直居中。
+     * @param {HTMLElement} el
+     * @param {string} text 提示文案
+     */
+    window.attachHoverTooltip = function (el, text) {
+      if (!el || !text) return;
+      const show = () => {
+        const tip = ensureFloatingTooltip();
+        tip.querySelector('.tip-text').textContent = text;
+        tip.classList.remove('hidden');
+        const r = el.getBoundingClientRect();
+        // 放按钮右侧(留 8px 间距),垂直居中对齐
+        tip.style.left = (r.right + 8) + 'px';
+        tip.style.top = (r.top + r.height / 2) + 'px';
+        tip.style.transform = 'translateY(-50%)';
+      };
+      const hide = () => {
+        const tip = document.getElementById('floating-tooltip');
+        if (tip) tip.classList.add('hidden');
+      };
+      el.addEventListener('mouseenter', show);
+      el.addEventListener('mouseleave', hide);
+      // 点击/移开时隐藏,避免 fixed 提示与滚动后的按钮错位
+      el.addEventListener('mousedown', hide);
+    };
+
+    // ---- 2.5c 浮动结果弹窗(点击触发,展示接口返回文本,放元素右侧) ----
+    // 交互类似「看不懂」:fixed 浮在按钮右侧、可覆盖到 iframe 上,有标题/关闭,
+    // 正文 markdown 渲染、超出滚动。供「过程」等需要弹窗展示返回文本的按钮复用。
+    let _resultPopAnchor = null;  // 当前弹窗的触发元素,用于"点击外部关闭"判定
+    function ensureResultPopover() {
+      let pop = document.getElementById('floating-result-popover');
+      if (pop) return pop;
+      pop = document.createElement('div');
+      pop.id = 'floating-result-popover';
+      pop.className = 'hidden flex flex-col rounded-lg shadow-xl border border-gray-200 bg-white';
+      pop.style.cssText = 'position:fixed; z-index:9999; width:28rem; max-height:60vh;';
+      // 头部:标题 + 关闭
+      const head = document.createElement('div');
+      head.className = 'flex items-center justify-between px-3 py-2 border-b border-gray-200';
+      head.style.flexShrink = '0';
+      const title = document.createElement('div');
+      title.className = 'text-sm font-medium text-gray-800';
+      title.textContent = '结果';
+      const close = document.createElement('button');
+      close.type = 'button';
+      close.className = 'text-gray-400 hover:text-gray-600 text-lg leading-none';
+      close.innerHTML = '&times;';
+      head.appendChild(title);
+      head.appendChild(close);
+      // 正文:markdown 渲染,超出滚动
+      const body = document.createElement('div');
+      body.className = 'markdown-body px-3 py-2';
+      body.style.cssText = 'flex:1; min-height:0; overflow-y:auto;';
+      pop.appendChild(head);
+      pop.appendChild(body);
+      document.body.appendChild(pop);
+      pop._titleEl = title;
+      pop._bodyEl = body;
+      // 关闭:关闭按钮 / 点击外部 / Esc
+      const hide = () => { pop.classList.add('hidden'); _resultPopAnchor = null; };
+      close.addEventListener('click', hide);
+      document.addEventListener('click', (e) => {
+        if (pop.classList.contains('hidden')) return;
+        if (pop.contains(e.target)) return;
+        if (_resultPopAnchor && _resultPopAnchor.contains(e.target)) return;
+        hide();
+      });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && !pop.classList.contains('hidden')) hide();
+      });
+      return pop;
+    }
+
+    /** 把结果弹窗 fixed 定位到 anchorEl 右侧;视口右/下空间不够时贴边。 */
+    function positionResultPopover(pop, anchorEl) {
+      const r = anchorEl.getBoundingClientRect();
+      const GAP = 8, MARGIN = 8;
+      const popW = pop.offsetWidth;
+      let left = r.right + GAP;
+      if (left + popW + MARGIN > window.innerWidth) {
+        left = Math.max(MARGIN, window.innerWidth - popW - MARGIN);
+      }
+      pop.style.left = `${left}px`;
+      const popH = pop.offsetHeight;
+      let top = r.top;
+      if (top + popH + MARGIN > window.innerHeight) {
+        top = Math.max(MARGIN, window.innerHeight - popH - MARGIN);
+      }
+      pop.style.top = `${top}px`;
+    }
+
+    /**
+     * 打开浮动结果弹窗,定位到 anchorEl 右侧,正文先显示加载占位。
+     * 返回正文元素:调用方拿到后渲染内容(成功 renderMarkdown,失败填错误提示),
+     * 内容高度变化后可调 window.repositionResultPopover() 重新贴边定位。
+     */
+    window.openResultPopover = function (anchorEl, title) {
+      const pop = ensureResultPopover();
+      _resultPopAnchor = anchorEl;
+      pop._titleEl.textContent = title || '结果';
+      pop._bodyEl.innerHTML = '<span class="text-gray-400">加载中…</span>';
+      pop.classList.remove('hidden');
+      positionResultPopover(pop, anchorEl);
+      return pop._bodyEl;
+    };
+    window.repositionResultPopover = function () {
+      const pop = document.getElementById('floating-result-popover');
+      if (pop && !pop.classList.contains('hidden') && _resultPopAnchor) {
+        positionResultPopover(pop, _resultPopAnchor);
+      }
+    };
+
+    // ---- 2.6 控件禁用/恢复 ----
+
+    /**
+     * 批量禁用/启用所有交互控件(按钮 + 输入框)。
+     * 请求进行中禁用,防止用户重复点击或误改 query。
+     *
+     * 注意推荐/检查列表里被用过的按钮(dataset.used === '1')要永久禁用,
+     * 恢复时跳过它们,否则点过的按钮请求结束后会被一并恢复成可点击。
+     *
+     * 这里通过 id/class 选择器实时取 DOM,避免子模块加载顺序问题。
+     */
+    window.setControlsDisabled = function (disabled) {
+      const ids = ['send-btn', 'check-confirm-btn', 'check-query-input', 'check-confused-btn',
+                   'recommend-confirm-btn', 'recommend-query-input', 'recommend-confused-btn',
+                   'new_query', 'deploy-btn',
+                   'imitate-btn', 'imitate-confirm', 'imitate-input',
+                   'jump-btn', 'jump-confirm', 'jump-input',
+                   'idea-btn', 'idea-confirm', 'idea-input',
+                   'task-state-btn',
+                   // 注:'refresh-page-btn'(刷新页面)刻意不在禁用列表里 ——
+                   //     任何操作进行中都允许随时刷新页面。
+                   'upload-btn', 'check-upload-btn', 'recommend-upload-btn',
+                   'page-log-modify', 'page-log-extra', 'page-log-analyze',
+                   'page-log-toggle'];
+      ids.forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.disabled = disabled;
+      });
+      document.querySelectorAll('.action-btn').forEach(btn => btn.disabled = disabled);
+      // 推荐/检查按钮(动态生成)也要跟着禁用,否则运行中还能点重复触发。
+      // 恢复时(disabled=false)跳过已用过的,保持永久禁用。
+      document.querySelectorAll('.recommend-btn').forEach(btn => {
+        if (!disabled && btn.dataset.used === '1') return;
+        btn.disabled = disabled;
+      });
+    };
+
+    // ---- 2.7 输入框字数限制 ----
+
+    /**
+     * 给文本输入框加字数限制 + 可选的实时计数器。
+     *
+     * 为什么不光靠 HTML maxlength:
+     *   1) maxlength 按 UTF-16 计数,emoji(占 2 个码元)会被截成乱码代理对
+     *   2) 中文输入法在"候选词"阶段会临时绕过 maxlength
+     * 所以这里用 Array.from(str).length 按 Unicode 码点重新计数(emoji 算 1 个),
+     * 并在 compositionend(中文输入法选词结束)后再校一遍。
+     * 建议 HTML 上仍保留 maxlength 作为浏览器层兜底,双重保险。
+     *
+     * @param {HTMLInputElement} inputEl  目标输入框
+     * @param {number}           max      最大字符数
+     * @param {HTMLElement}     [counterEl] 可选的计数器元素。传了就实时显示 N/max
+     *                                      并按用量切换颜色 class(灰/橙/红)。
+     *                                      其定位等基础 class 应写在 HTML 上,
+     *                                      此函数只增删颜色 class,不覆盖其它样式。
+     */
+    window.initCharLimit = function (inputEl, max, counterEl) {
+      if (!inputEl || !max) return;
+
+      // 颜色 class:仅这三个由本函数管理,增删时不影响 HTML 上的其它 class
+      const COLOR_CLASSES = ['text-gray-400', 'text-orange-500', 'text-red-500', 'font-medium'];
+
+      function countChars(str) {
+        return Array.from(str).length; // 按码点切分,emoji 算 1 个
+      }
+
+      function updateCounter() {
+        if (!counterEl) return;
+        const n = countChars(inputEl.value);
+        counterEl.textContent = `${n}/${max}`;
+        counterEl.classList.remove(...COLOR_CLASSES);
+        // 颜色分级:平时灰,接近上限(80%)橙,达到上限红+加粗
+        if (n >= max) {
+          counterEl.classList.add('text-red-500', 'font-medium');
+        } else if (n >= max * 0.8) {
+          counterEl.classList.add('text-orange-500');
+        } else {
+          counterEl.classList.add('text-gray-400');
+        }
+      }
+
+      function enforce() {
+        const chars = Array.from(inputEl.value);
+        if (chars.length > max) {
+          inputEl.value = chars.slice(0, max).join(''); // 超长截断
+        }
+        updateCounter();
+      }
+
+      // input:键入/粘贴/删除/拖入文本/输入法每次合成更新都会触发
+      inputEl.addEventListener('input', enforce);
+      // compositionend:中文输入法选词结束后再截一次,
+      // 因为合成阶段 input 事件里 value 可能短暂超长
+      inputEl.addEventListener('compositionend', enforce);
+      updateCounter(); // 初次对一遍(可能已有预填值)
+    };
+
+
+    // ============================================================
+    // 模块 3:localStorage 数据层
+    //   - 上一次命令的读写(lastCommand)
+    //   - 输入框历史下拉(createInputHistory)
+    //   折叠状态和分隔线比例由各自的功能模块就近管理
+    // ============================================================
+
+    // ---- 3.1 上一次命令 ----
+
+    /**
+     * 从 localStorage 读取上一次命令记录。
+     * 读不到、解析失败、字段不全时一律返回空对象,保证后续渲染逻辑能正常走。
+     */
+    function loadLastCommand() {
+      try {
+        const raw = localStorage.getItem(window.LAST_CMD_KEY);
+        if (!raw) return { name: '', time: '', duration: '', status: '', msg: '', price: '' };
+        const obj = JSON.parse(raw);
+        // 简单做下字段兜底,避免存进去的是不完整的旧数据
+        return {
+          name:     obj.name     || '',
+          time:     obj.time     || '',
+          duration: obj.duration || '',  // 运行时长(已格式化的字符串)
+          status:   obj.status   || '',
+          msg:      obj.msg      || '',
+          price:    obj.price ?? ''       // 本次命令的总价(model_info.total_price),没有则空
+        };
+      } catch (e) {
+        console.warn('读取上一次命令失败:', e);
+        return { name: '', time: '', duration: '', status: '', msg: '', price: '' };
+      }
+    }
+
+    /**
+     * 把当前 lastCommand 写入 localStorage。
+     * 失败时只打 warn,不影响主流程。
+     */
+    window.saveLastCommand = function () {
+      try {
+        localStorage.setItem(window.LAST_CMD_KEY, JSON.stringify(window.lastCommand));
+      } catch (e) {
+        console.warn('保存上一次命令失败:', e);
+      }
+    };
+
+    /**
+     * 从 delay_say 返回的 data.model_info.total_price 提取总价,存入命令行记录。
+     * 各 delay_say 成功分支统一调用 window.applyCommandPrice(data)。
+     * 没有 model_info / total_price(例如不消耗模型的操作)时清空 price,
+     * 这样命令行就不显示价格,自然兼容。
+     * model_info 其余字段(input_price/output_price/各类 tokens/search_num/
+     * pic_num/char_num/run_time)后端会一并返回,目前前端只展示 total_price。
+     */
+    window.applyCommandPrice = function (data) {
+      // model_info 在响应的 data 键下(data.data.model_info);兼容顶层 data.model_info。
+      const mi = (data && data.data && data.data.model_info) || (data && data.model_info);
+      const tp = mi ? mi.total_price : undefined;
+      window.lastCommand.price = (tp === undefined || tp === null) ? '' : tp;
+    };
+
+    // 用对象集中保存"上一次命令"的相关信息,方便统一渲染。
+    // 初始化时直接从 localStorage 读,做到刷新后仍能显示。
+    // 挂到 window 上,callDelaySay / handleDeploy / updateLastCommandInfo 都要读写它。
+    window.lastCommand = loadLastCommand();
+
+    // ---- 3.2 输入框历史下拉(datalist) ----
+    // 每个输入框最多保留 INPUT_HISTORY_LIMIT 条最近输入,去重 + LRU:
+    //   - 重复内容不会出现两次,已存在的条目会被提到最前
+    //   - 超过条数限制时丢弃末尾最老的
+    // 用 HTML5 <datalist> 渲染下拉,原生支持,聚焦时自动弹出。
+
+    /**
+     * 创建一个输入框 + datalist 的历史绑定器。
+     * 调用方传入两者的 DOM 元素和一个 storageKeyName,得到 { record, rerender }:
+     *   - record(value)   :手动写入一条记录(通常在"提交"时机调,如点确定/按回车)
+     *   - rerender()      :把当前历史重新渲染到 datalist 的 <option> 里
+     * 内部启动时会自动先 rerender 一次,把已有历史回填到下拉里。
+     *
+     * @param {HTMLInputElement} inputEl    输入框元素
+     * @param {HTMLDataListElement} listEl  对应的 datalist 元素
+     * @param {string} storageKeyName       存储用的键名(不含前缀),如 "newQuery"
+     */
+    /**
+     * 创建一个输入框的历史记录下拉绑定器(自定义面板版)。
+     * 改用自定义下拉而非 <datalist>:datalist 的项由浏览器原生渲染,
+     * 无法自定义样式、也无法响应悬停,长文本会被截断且看不到全文。
+     * 自定义面板里每条历史:列表内 truncate 截断显示,鼠标悬停时
+     * 通过 title 显示完整文本,适合较长的历史输入。
+     *
+     * 数据层(localStorage 存取 / 去重 / LRU / 限条数)与原实现一致。
+     * 入参的 listEl(原 datalist)不再用于渲染,仅为兼容旧调用签名而保留;
+     * 面板由本函数动态创建并插入到输入框父级。
+     *
+     * @param {HTMLInputElement}    inputEl        输入框
+     * @param {HTMLElement|null}    listEl         旧 datalist(忽略,可传 null)
+     * @param {string}              storageKeyName localStorage key 区分名
+     * @param {string}              [placement]    展开方向:'down'(默认,面板在
+     *                                             输入框下方) | 'up'(面板在上方,
+     *                                             用于贴近视口底部的输入框)
+     */
+    window.createInputHistory = function (inputEl, listEl, storageKeyName, placement, taskScoped) {
+      if (taskScoped === undefined) taskScoped = true; // 默认按 task 隔离
+      // taskScoped=true:key 拼上 taskName,各 task 各记一份,不互相串;
+      // false:不拼 taskName,跨 task 全局共享(如「模仿」弹窗输入框历史)。
+      const KEY = taskScoped
+        ? `${window.STORAGE_PREFIX}inputHistory:${storageKeyName}:${window.taskName}`
+        : `${window.STORAGE_PREFIX}inputHistory:${storageKeyName}`;
+      const up = placement === 'up';
+
+      // datalist 已不用:移除输入框的 list 关联,避免原生下拉与自定义面板并存
+      inputEl.removeAttribute('list');
+
+      // 动态创建下拉面板。定位相对输入框的定位父级:
+      // 输入框外层是 .relative 容器(三处 HTML 皆如此),面板 absolute 贴其上/下方。
+      const panel = document.createElement('div');
+      panel.className = 'hidden absolute left-0 right-0 z-50 ' +
+                        'rounded-md border border-gray-200 bg-white shadow-lg ' +
+                        'overflow-y-auto';
+      // 上限 10 条历史时面板可能很高,限制最大可视高度,超出内部滚动。
+      // 240px 约能稳定显示 7-8 条,剩余通过滚动查看;放大到 10 条全展开
+      // 会遮挡过多相邻区域(底部输入框上方就是命令行/上传文件标签)。
+      panel.style.maxHeight = '240px';
+      if (up) {
+        // 向上展开:面板底边贴输入框顶边
+        panel.style.bottom = '100%';
+        panel.style.marginBottom = '4px';
+      } else {
+        // 向下展开:面板顶边贴输入框底边
+        panel.style.top = '100%';
+        panel.style.marginTop = '4px';
+      }
+      const host = inputEl.parentElement;
+      if (host) host.appendChild(panel);
+
+      function load() {
+        try {
+          const raw = localStorage.getItem(KEY);
+          if (!raw) return [];
+          const arr = JSON.parse(raw);
+          return Array.isArray(arr) ? arr.filter(x => typeof x === 'string') : [];
+        } catch (e) {
+          return [];
+        }
+      }
+
+      function save(arr) {
+        try {
+          localStorage.setItem(KEY, JSON.stringify(arr));
+        } catch (e) {
+          console.warn(`保存输入历史失败 [${storageKeyName}]:`, e);
+        }
+      }
+
+      function hidePanel() { panel.classList.add('hidden'); }
+      function showPanel() {
+        // 有内容才显示
+        if (panel.children.length) panel.classList.remove('hidden');
+      }
+
+      function rerender() {
+        const items = load();
+        panel.innerHTML = '';
+        items.forEach(v => {
+          const opt = document.createElement('button');
+          opt.type = 'button';
+          // truncate:列表内单行截断;title:悬停显示完整文本(应对长文本)
+          opt.className = 'block w-full text-left text-sm px-3 py-2 ' +
+                          'text-gray-700 hover:bg-indigo-50 truncate';
+          opt.textContent = v;
+          opt.title = v;
+          // 用 mousedown 而非 click:mousedown 早于输入框 blur 触发,
+          // 否则 blur 先隐藏面板会导致 click 落空选不中。
+          opt.addEventListener('mousedown', (e) => {
+            e.preventDefault();
+            inputEl.value = v;
+            hidePanel();
+            // 触发 input 事件,让字数计数器等监听同步更新
+            inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+            inputEl.focus();
+          });
+          panel.appendChild(opt);
+        });
+      }
+
+      function record(value) {
+        const v = (value || '').trim();
+        if (!v) return; // 空值不入库
+        let items = load();
+        // 去重:已存在则先移除,再插到最前面,实现 LRU
+        items = items.filter(x => x !== v);
+        items.unshift(v);
+        // 限制条数
+        if (items.length > window.INPUT_HISTORY_LIMIT) {
+          items = items.slice(0, window.INPUT_HISTORY_LIMIT);
+        }
+        save(items);
+        rerender();
+      }
+
+      // 聚焦显示面板,失焦延时隐藏(延时是为了让 option 的 mousedown 先执行)
+      inputEl.addEventListener('focus', showPanel);
+      inputEl.addEventListener('blur', () => setTimeout(hidePanel, 120));
+
+      // 启动时回填历史
+      rerender();
+
+      return { record, rerender };
+    };
+
+
+    // ============================================================
+    // 模块 4:顶部状态行(上一次命令)
+    // ============================================================
+
+    /**
+     * 把 lastCommand 对象的内容渲染到顶部状态行。
+     * 三种状态的颜色:
+     *   - pending(运行中) -> 黄色
+     *   - success(成功)   -> 绿色
+     *   - error(失败)     -> 红色
+     */
+    /**
+     * 根据命令状态切换浏览器标签页 favicon 为对应颜色的圆点。
+     * 用 SVG 数据 URL 动态生成图标,纯前端实现、无需后端资源。
+     * 颜色与命令行文字状态色保持一致:
+     *   pending(运行中) -> 黄  #eab308
+     *   success(执行成功) -> 绿 #16a34a
+     *   error / 其他失败 -> 红 #dc2626
+     */
+    function setFaviconDot(status) {
+      const color = status === 'success' ? '#16a34a'
+                  : status === 'pending' ? '#eab308'
+                  : '#dc2626';
+      // 32x32 的实心圆点,留 2px 边距让圆不顶到画布边缘
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">` +
+                  `<circle cx="16" cy="16" r="14" fill="${color}"/></svg>`;
+      const href = `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+
+      // 复用页面已有的 icon link,没有则新建一个
+      let link = document.querySelector('link[rel="icon"], link[rel="shortcut icon"]');
+      if (!link) {
+        link = document.createElement('link');
+        link.rel = 'icon';
+        document.head.appendChild(link);
+      }
+      link.type = 'image/svg+xml';
+      link.href = href;
+    }
+
+    window.updateLastCommandInfo = function () {
+      const lastCmdInfo = document.getElementById('last-command-info');
+      if (!lastCmdInfo) return;
+      const lastCommand = window.lastCommand;
+      // 还没执行过任何命令
+      if (!lastCommand.name) {
+        lastCmdInfo.textContent = '暂无执行记录';
+        return;
+      }
+      let statusColor;
+      switch (lastCommand.status) {
+        case 'success': statusColor = 'text-green-600'; break;
+        case 'pending': statusColor = 'text-yellow-600'; break;
+        default:        statusColor = 'text-red-600';
+      }
+      // 运行时长是可选字段:老数据或运行中状态可能没有 duration
+      const durationPart = lastCommand.duration
+        ? ` | 运行时长:<span class="font-medium">${lastCommand.duration}</span>`
+        : '';
+      // 价格:仅在命令成功且后端返回了 total_price 时展示(model_info.total_price)。
+      // pending / error 状态不展示,避免显示上一条命令残留的价格。
+      const pricePart = (lastCommand.status === 'success'
+                         && lastCommand.price !== '' && lastCommand.price != null)
+        ? ` | 价格:<span class="font-medium">${lastCommand.price}元</span>`
+        : '';
+      lastCmdInfo.innerHTML = `
+        上一次命令:<span class="font-medium">${lastCommand.name}</span> 
+        | 执行时间:${lastCommand.time}${durationPart}${pricePart} 
+        | 状态:<span class="${statusColor} font-medium">${lastCommand.msg}</span>
+      `;
+      // 同步切换浏览器标签 favicon 为对应颜色圆点,
+      // 让用户切到其它标签页时也能从图标颜色看到任务执行状态。
+      setFaviconDot(lastCommand.status);
+    };
+
+
+    // ============================================================
+    // 模块 5:核心接口 callDelaySay
+    //   被"修改需求"按钮、"操作按钮"、推荐/检查列表的按钮共用
+    // ============================================================
+
+    /**
+     * 核心接口调用:把用户输入或按钮文字发到后端。
+     *
+     * @param {string}  newQuery       要发送的新指令文本
+     * @param {boolean} isModifyDemand 是否为"局部刷新"类流程
+     *                                 true  -> 局部刷新 Markdown,不刷整页
+     *                                 false -> 成功后刷新整页(执行了改变状态的动作)
+     * @param {string} [displayName]   状态行里显示的命令名。
+     *                                 不传时:局部流程显示"修改需求",其他显示 newQuery。
+     * @param {string} [componentName] 组件英文名,用于后端埋点
+     * @param {string} [oldQueryOverride] 覆盖 old_query 字段。
+     *                                 不传 / undefined 时按默认取当前需求 markdown 的文本;
+     *                                 传字符串(含空串)则用它替代,适用于不基于"当前需求"
+     *                                 而是别的上下文发起的修改(如「日志-修改需求」按钮
+     *                                 拿弹窗日志当 old_query)。
+     */
+    window.callDelaySay = async function (newQuery, isModifyDemand, displayName, componentName, oldQueryOverride) {
+      const lastCommand = window.lastCommand;
+      const queryMd    = document.getElementById('query-markdown');
+      const newQueryEl = document.getElementById('new_query');
+
+      // 调用方应传入组件英文名,用于后端埋点定位是哪个 UI 入口触发。
+      // 缺省时回退到 'unknown' 并打 warn,方便发现遗漏调用点。
+      if (!componentName) {
+        console.warn('[callDelaySay] 缺少 componentName 参数,已回退为 unknown。调用栈:', new Error().stack);
+        componentName = 'unknown';
+      }
+
+      // 先记录这次命令的基础信息
+      lastCommand.name = displayName || (isModifyDemand ? '修改需求' : newQuery);
+      lastCommand.time = window.formatTime();
+      // 清掉上次命令残留的时长,避免在请求中途万一渲染时显示错误数据
+      lastCommand.duration = '';
+      // 进入"运行中"状态:黄色提示,让用户立刻知道命令已经在跑
+      lastCommand.status = 'pending';
+      lastCommand.msg = '运行中…';
+      window.updateLastCommandInfo();
+
+      // 用 performance.now() 而不是 Date.now():
+      //   - 精度更高(亚毫秒)
+      //   - 单调递增,不受系统时间调整、夏令时影响,更适合"计时"场景
+      const startedAt = performance.now();
+
+      // 禁用所有交互控件(按钮 + 输入框):避免请求未完成时用户重复操作
+      window.setControlsDisabled(true);
+
+      // old_query:默认取当前需求内容的纯文本(textContent 而非 innerHTML,
+      // 避免把渲染后的 HTML 标签带进去)。若调用方传了 oldQueryOverride,
+      // 用它替代——「日志-修改需求」按钮用弹窗日志文本作 old_query 即走此路径。
+      const old_query = (typeof oldQueryOverride === 'string')
+        ? oldQueryOverride
+        : queryMd.textContent.trim();
+
+      // 标记请求是否成功。用于 finally 里判断要不要恢复控件:
+      // 唯一不恢复的情况是"操作按钮成功" —— 因为马上要 reload,恢复也是白做。
+      let succeeded = false;
+
+      try {
+        const res = await fetch(`${window.API_BASE}/delay_say`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            // voicefrom 三级格式:pcweb.producer.{组件英文名},便于后端按 UI 入口分别统计
+            voicefrom: `pcweb.producer.${componentName}`,
+            address: { latitude: 116.3911, longitude: 39.9062 },
+            // target_type 取自 /fun 接口返回值(window.targetType);
+            // target_id 用任务名标识具体哪个应用
+            target_type: window.targetType,
+            target_id: window.taskName,
+            old_query: old_query,
+            new_query: newQuery
+          })
+        });
+
+        // 错误来源 1:网络 / HTTP 状态码非 2xx
+        // fetch 对 4xx/5xx 不会自动 reject,需要手动检查
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+        const data = await res.json();
+
+        // 错误来源 2:HTTP 200 但业务码 code !== 0
+        // 抛错让 catch 统一处理,避免 success 分支里再写一遍错误渲染
+        if (data?.code !== 0) {
+          throw new Error(`业务错误 code=${data?.code} ${data?.message || ''}`);
+        }
+
+        // 走到这里就是成功
+        succeeded = true;
+        lastCommand.status = 'success';
+        lastCommand.msg = '执行成功';
+        // 记录本次命令总价(data.model_info.total_price),供命令行展示
+        window.applyCommandPrice(data);
+
+        if (isModifyDemand) {
+          // 局部更新流程(修改需求 / 推荐按钮)
+          // 接口约定:响应为 { code, data: { message, query, model_info } },
+          // 需求内容在 data.data.query(即 响应.data.query)。
+          // 兼容个别接口把字段放在顶层的情况,fallback 到 data.query。
+          const payload = data.data || {};
+          const newQueryContent = payload.query ?? data.query;
+          if (newQueryContent) window.renderMarkdown(queryMd, newQueryContent);
+          newQueryEl.value = '';
+          // 程序化赋值不会触发 input 事件,这里手动派发一次,
+          // 让底部字数计数器之类的监听者能同步刷新
+          newQueryEl.dispatchEvent(new Event('input', { bubbles: true }));
+          // 注:delay_say 不返回 html_show_info,「生成结果分析」区不在这里刷新;
+          //     该区由首屏 / refreshPageData 的 /fun 响应(其 html_show_info)填充。
+          // 修改成功后把左栏滚动定位,使「版本信息」块的上边框落在屏幕垂直中点,
+          // 让用户视线正好落在刚刷新的需求底部 + 紧随其后的「上次修改」蓝条交界处。
+          // 锚点优先级:
+          //   1) #version-info-block:正是"版本信息/上次修改"块,刷新后通常非空、显示出来
+          //   2) [data-section="recommend"]:版本信息为空时的兜底——
+          //      产品需求之后下一个稳定可见的 section
+          // 用 requestAnimationFrame 确保 renderMarkdown 后 DOM 高度已就绪,
+          // 否则此刻算出的目标滚动位置可能基于旧高度。
+          requestAnimationFrame(() => {
+            const versionBlock = document.getElementById('version-info-block');
+            const anchor = (versionBlock && !versionBlock.classList.contains('hidden'))
+              ? versionBlock
+              : document.querySelector('[data-section="recommend"]');
+            if (!anchor) return;
+            const leftPane = document.getElementById('left-pane');
+            if (leftPane) {
+              // scrollIntoView 无法做到"元素上边框对齐视口中点"(block:'center' 是元素居中),
+              // 所以按视口中点手动算:让 anchor 上边框的视口 top == innerHeight/2。
+              // 滚动容器是 #left-pane,其 scrollTop 每增减 d,anchor 视口 top 同步减增 d。
+              const anchorTop = anchor.getBoundingClientRect().top; // 相对视口
+              const screenMid = window.innerHeight / 2;
+              const maxScroll = leftPane.scrollHeight - leftPane.clientHeight;
+              let target = leftPane.scrollTop + (anchorTop - screenMid);
+              target = Math.max(0, Math.min(target, maxScroll)); // clamp 到合法范围
+              leftPane.scrollTo({ top: target, behavior: 'smooth' });
+            } else {
+              // 兜底:拿不到滚动容器时退回居中
+              anchor.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }
+          });
+        } else {
+          // 其他操作(确认/删除/重新生成等):直接刷新整页拿最新状态
+          // 注意:reload 在 finally 之后才真正发生(事件循环结束时),
+          // 所以 finally 里的 saveLastCommand 来得及把状态写盘。
+          location.reload();
+        }
+      } catch (err) {
+        // 网络错误、HTTP 错误、JSON 解析错误都会到这里
+        console.error('请求失败:', err);
+        lastCommand.status = 'error';
+        lastCommand.msg = '执行失败';
+      } finally {
+        // 计算运行时长。无论成功失败都要算,这样失败的耗时也能展示
+        // (能直观看出是"快速失败"还是"超时失败")。
+        lastCommand.duration = window.formatDuration(performance.now() - startedAt);
+
+        // 状态信息更新放在 finally 里统一做,保证 duration 一定能被渲染出来
+        window.updateLastCommandInfo();
+
+        // 关键:把保存放在这里能保证 location.reload() 之前 lastCommand 已经写入存储,
+        //      否则刷新后状态就丢了。
+        window.saveLastCommand();
+
+        // 控件恢复规则:只要不会触发 reload 就要恢复,否则会一直卡在禁用状态。
+        //   修改需求成功 -> 不 reload,恢复
+        //   修改需求失败 -> 不 reload,恢复
+        //   操作按钮成功 -> 会 reload,不用恢复(即将刷新)
+        //   操作按钮失败 -> 不 reload,恢复
+        const willReload = succeeded && !isModifyDemand;
+        if (!willReload) window.setControlsDisabled(false);
+      }
+      // 返回成功标志:供选项主按钮判定"成功才保持禁用,失败则恢复可点"
+      return succeeded;
+    };
+
+
+    // ============================================================
+    // 模块 5.5:上线按钮专用接口 handleDeploy
+    //   和 callDelaySay 走的是同一个后端接口 /delay_say,但行为有别:
+    //     - new_query 固定为 "上线",old_query 固定为 ""(不取当前需求)
+    //     - 无论成功或失败,都只更新顶部命令行状态,不跳转、不刷新页面、
+    //       不改动 Markdown(即便后端返回了新的 task_name 也不据此切换任务)
+    //   因为请求参数差异较大,单独成函数比往 callDelaySay 里加分支更清晰。
+    // ============================================================
+
+    window.handleDeploy = async function () {
+      const lastCommand = window.lastCommand;
+
+      // 与 callDelaySay 保持一致的命令行 pending 渲染
+      lastCommand.name = '上线';
+      lastCommand.time = window.formatTime();
+      lastCommand.duration = '';
+      lastCommand.status = 'pending';
+      lastCommand.msg = '运行中…';
+      window.updateLastCommandInfo();
+
+      const startedAt = performance.now();
+      // 上线进行中也要禁用所有交互控件,避免重复发起
+      window.setControlsDisabled(true);
+
+      try {
+        const res = await fetch(`${window.API_BASE}/delay_say`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            // 上线按钮是唯一调用点,组件名硬编码 deploy_btn
+            voicefrom: `pcweb.producer.deploy_btn`,
+            address: { latitude: 116.3911, longitude: 39.9062 },
+            target_type: window.targetType,
+            target_id: window.taskName,
+            old_query: '',
+            new_query: '上线'
+          })
+        });
+        // 错误来源 1:网络 / HTTP 状态码非 2xx
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        // 错误来源 2:HTTP 200 但业务码 code !== 0
+        // 抛错让 catch 统一处理,避免 success 分支里再写一遍错误渲染
+        if (data?.code !== 0) {
+          throw new Error(`业务错误 code=${data?.code} ${data?.message || ''}`);
+        }
+
+        lastCommand.status = 'success';
+        lastCommand.msg = '执行成功';
+        window.applyCommandPrice(data);
+        // 上线成功后只更新命令行状态,不跳转、不刷新页面。
+      } catch (err) {
+        console.error('上线请求失败:', err);
+        lastCommand.status = 'error';
+        lastCommand.msg = '执行失败';
+      } finally {
+        lastCommand.duration = window.formatDuration(performance.now() - startedAt);
+        window.updateLastCommandInfo();
+        window.saveLastCommand();
+        // 上线不再触发跳转,无论成功失败都恢复控件,
+        // 否则界面会一直卡在禁用状态。
+        window.setControlsDisabled(false);
+      }
+    };
+
+
+    // ============================================================
+    // 模块 5.6:输入弹窗工厂 createDelaySayPopover
+    //   把"按钮 + 弹窗(文本框+确定+说明)"这类同构组件抽象成工厂。
+    //   模仿、任务跳转两个弹窗结构与行为完全一致,仅 4 处字面量不同:
+    //   id 前缀、new_query、命令名、voicefrom 埋点名。
+    //   行为:点按钮切换显隐 / 点外部关闭 / Esc 关闭 / 回车=确定 /
+    //         提交走 callDelaySay 同款命令行生命周期,成功后整页 reload。
+    //
+    //   @param {Object} opts
+    //   @param {string} opts.wrapId      外层容器 id(用于"点外部关闭"判断)
+    //   @param {string} opts.btnId       触发按钮 id
+    //   @param {string} opts.popoverId   弹窗 id
+    //   @param {string} opts.inputId     文本框 id
+    //   @param {string} opts.confirmId   确定按钮 id
+    //   @param {string} [opts.counterId] 可选,字数计数器元素 id
+    //   @param {string} opts.commandName 命令行显示的命令名
+    //   @param {string} opts.newQuery    delay_say 的 new_query 固定值
+    //   @param {string} opts.component   voicefrom 末级埋点名
+    // ============================================================
+    window.createDelaySayPopover = function (opts) {
+      const wrap    = document.getElementById(opts.wrapId);
+      const btn     = document.getElementById(opts.btnId);
+      const popover = document.getElementById(opts.popoverId);
+      const input   = document.getElementById(opts.inputId);
+      const confirm = document.getElementById(opts.confirmId);
+      // 任一元素缺失就不初始化,避免后续空引用报错
+      if (!wrap || !btn || !popover || !input || !confirm) return;
+
+      // 弹窗输入框统一加 200 字限制;有 counterId 则带实时计数器
+      window.initCharLimit(input, 200,
+        opts.counterId ? document.getElementById(opts.counterId) : null);
+
+      function open()   { popover.classList.remove('hidden'); input.focus(); }
+      function close()  { popover.classList.add('hidden'); }
+      function isOpen() { return !popover.classList.contains('hidden'); }
+
+      // 按钮:切换显隐。stopPropagation 阻止冒泡,
+      // 否则这次点击会立刻被下面的"外部点击"逻辑关掉。
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        isOpen() ? close() : open();
+      });
+
+      // 外部点击关闭:点击目标不在容器内时关闭
+      document.addEventListener('click', (e) => {
+        if (isOpen() && !wrap.contains(e.target)) close();
+      });
+
+      // Esc 关闭
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && isOpen()) close();
+      });
+
+      // 提交:走 callDelaySay 同款命令行生命周期
+      async function submit() {
+        const text = input.value.trim();
+        if (!text) { input.focus(); return; }
+        // 提交副作用钩子(如:把当次输入入历史下拉)。在校验非空后、
+        // 真正发请求之前调用——若钩子抛错也不影响主流程(单独 try)。
+        if (typeof opts.onSubmit === 'function') {
+          try { opts.onSubmit(text); } catch (e) { console.warn('onSubmit 钩子异常:', e); }
+        }
+        // 运行期间锁住全部控件,防并发提交
+        window.setControlsDisabled(true);
+
+        const lastCommand = window.lastCommand;
+        const startedAt = performance.now();
+        lastCommand.name = opts.commandName;
+        lastCommand.time = window.formatTime();
+        lastCommand.duration = '';
+        lastCommand.status = 'pending';
+        lastCommand.msg = '运行中…';
+        window.updateLastCommandInfo();
+
+        try {
+          const res = await fetch(`${window.API_BASE}/delay_say`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              voicefrom: `pcweb.producer.${opts.component}`,
+              address: { latitude: 116.3911, longitude: 39.9062 },
+              target_type: window.targetType,
+              target_id: window.taskName,
+              old_query: text,            // 文本框内容
+              new_query: opts.newQuery    // 固定指令
+            })
+          });
+          const data = await res.json();
+          if (data.code === 0) {
+            lastCommand.status = 'success';
+            lastCommand.msg = '执行成功';
+            window.applyCommandPrice(data);
+            close();
+          } else {
+            lastCommand.status = 'error';
+            lastCommand.msg = '执行失败';
+            console.error(`${opts.commandName}请求失败:`, data.message);
+            window.setControlsDisabled(false);
+          }
+        } catch (err) {
+          lastCommand.status = 'error';
+          lastCommand.msg = '执行失败';
+          console.error(`${opts.commandName}请求异常:`, err);
+          window.setControlsDisabled(false);
+        } finally {
+          lastCommand.duration = window.formatDuration(performance.now() - startedAt);
+          window.updateLastCommandInfo();
+          // 关键:saveLastCommand 必须在 reload 之前完成,
+          // 否则刷新打断 JS,这次命令记录写不进 localStorage。
+          window.saveLastCommand();
+        }
+
+        // 大改类操作,成功后整页刷新拿最新结果。
+        // 放在 finally 之后:确保状态已写盘再 reload。
+        if (lastCommand.status === 'success') {
+          location.reload();
+        }
+      }
+
+      confirm.addEventListener('click', submit);
+      // 回车提交已停用:统一只通过点击确定按钮提交。
+    };
+
+    // ============================================================
+    // 模块 5.7:文件上传 initFileUpload
+    //   加号按钮 / 历史文件弹窗 / 文件名标签区的全部逻辑。
+    //   工厂化:接受一组 DOM id 作为参数,使同一套逻辑可被多处复用
+    //   (底部「修改需求」旁的加号 + 「问题和技术分析」区块内的加号)。
+    //   不传 opts 时所有 id 回退到底部那套默认值,保持历史调用不变。
+    //   返回接口对象,供调用方读取已上传文件:
+    //     getFiles()       -> 已上传文件数组 [{name,url}]
+    //     hasFiles()       -> 是否有已上传文件
+    //     buildLinkBlock() -> 拼到请求内容末尾的文件链接块文本
+    //   DOM 不存在时返回空操作接口,调用方可安全降级。
+    //
+    //   @param {Object} [opts] 各 DOM 元素的 id;缺省即底部默认值
+    //     opts.uploadBtnId / fileInputId / uploadedFilesId /
+    //     uploadWrapId / uploadHistoryId / historyWholeId /
+    //     historyTaskId / historyPreviewId / historyPreviewImgId
+    // ============================================================
+    window.initFileUpload = function (opts) {
+      // 合并默认 id(底部那套)与调用方传入的 id
+      const ID = Object.assign({
+        uploadBtnId:        'upload-btn',
+        fileInputId:        'file-input',
+        uploadedFilesId:    'uploaded-files',
+        uploadWrapId:       'upload-wrap',
+        uploadHistoryId:    'upload-history',
+        historyWholeId:     'history-whole',
+        historyTaskId:      'history-task',
+        historyPreviewId:   'history-preview',
+        historyPreviewImgId:'history-preview-img',
+        // 图片预览区里图片右侧的信息块(大小 / 长宽 / 后缀)
+        historyPreviewMetaId:'history-preview-meta',
+        // inputId:本上传组件关联的文本框 id。
+        //   聚焦该文本框后按粘贴快捷键,若剪贴板有截图则自动上传。
+        //   默认 new_query(底部「修改需求」输入框)。
+        inputId:            'new_query',
+        // floating:历史弹窗是否用 fixed 定位浮在视口上。
+        //   false(默认)-> 弹窗用 absolute 相对 #upload-wrap 定位(底部加号:
+        //                  父级无 overflow 裁切,absolute 够用)。
+        //   true        -> 弹窗用 fixed 定位,按加号按钮位置动态算坐标,
+        //                  脱离祖先的 overflow 裁切,可覆盖到右侧 iframe 上
+        //                  (问题和技术分析区:#left-pane 有 overflow-y:auto,
+        //                   absolute 会被裁切)。
+        floating:           false,
+        // component:本上传入口的组件名,拼进 voicefrom(pcweb.producer.{component}),
+        //   供后端区分是哪个按钮/区域触发的上传。默认主输入区 upload_btn;
+        //   检查区 / 推荐区调用时各自覆盖为 check_upload_btn / recommend_upload_btn。
+        component:          'upload_btn'
+      }, opts || {});
+
+      // DOM 不在则返回空操作接口,避免调用方报错
+      if (!document.getElementById(ID.uploadBtnId)) {
+        return { getFiles: () => [], hasFiles: () => false, buildLinkBlock: () => '' };
+      }
+
+    const uploadBtn      = document.getElementById(ID.uploadBtnId);
+    const fileInput      = document.getElementById(ID.fileInputId);
+    const uploadedFilesEl = document.getElementById(ID.uploadedFilesId);
+    const MAX_FILE_SIZE  = 50 * 1024 * 1024; // 50MB
+
+    // 已上传文件列表:每项 { name, url }。顺序即 file1/file2/... 的编号顺序。
+    const uploadedFiles = [];
+
+    // 构造拼接到 new_query 末尾的文件链接块。
+    // 键名用 file1/file2/... 序号;用标准 JSON(JSON.stringify 保证双引号、转义正确)。
+    function buildFileLinkBlock() {
+      const obj = {};
+      uploadedFiles.forEach((f, i) => {
+        obj[`file${i + 1}`] = f.url;
+      });
+      return '链接列表如下:\n' +
+             JSON.stringify(obj, null, 2);
+    }
+
+    // 渲染文件标签区
+    function renderUploadedFiles() {
+      // 无文件时整块隐藏,不占垂直空间
+      if (uploadedFiles.length === 0) {
+        uploadedFilesEl.classList.add('hidden');
+        uploadedFilesEl.innerHTML = '';
+        return;
+      }
+      uploadedFilesEl.classList.remove('hidden');
+      uploadedFilesEl.innerHTML = '';
+      uploadedFiles.forEach((f) => {
+        // 每个标签:相对定位,✕ 删除按钮绝对定位在右上角
+        const tag = document.createElement('div');
+        tag.className = 'relative inline-flex items-center max-w-[200px] pl-2 pr-5 py-1 ' +
+                        'bg-indigo-50 border border-indigo-200 rounded text-xs text-indigo-700';
+        // 文件名:超长省略号,hover 显示完整名
+        const nameSpan = document.createElement('span');
+        nameSpan.className = 'truncate';
+        nameSpan.textContent = f.name;
+        nameSpan.title = f.name;
+        // ✕ 删除按钮:贴右上角
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.textContent = '×';
+        delBtn.title = '删除';
+        delBtn.className = 'absolute -top-1.5 -right-1.5 w-4 h-4 flex items-center justify-center ' +
+                           'text-xs leading-none bg-gray-400 text-white rounded-full ' +
+                           'hover:bg-red-500 transition-colors';
+        delBtn.addEventListener('click', () => {
+          // 按对象引用删除,而非闭包里的索引:重渲染后索引会错位,引用不会
+          const pos = uploadedFiles.indexOf(f);
+          if (pos !== -1) uploadedFiles.splice(pos, 1);
+          renderUploadedFiles(); // 重渲染,file1/file2 序号自动重排
+        });
+        tag.appendChild(nameSpan);
+        tag.appendChild(delBtn);
+        uploadedFilesEl.appendChild(tag);
+      });
+    }
+
+    // 把上传结果(成功/失败)写到命令行
+    // status: 'success' | 'error'
+    function reportUpload(status, msg, data) {
+      const lc = window.lastCommand;
+      lc.name = '上传文件';
+      lc.time = window.formatTime();
+      lc.duration = '';
+      lc.status = status;
+      lc.msg = msg;
+      // 上传接口返回的 data.model_info.total_price 写入命令行价格;
+      // 不传 data(上传失败 / 文件过大 / 从列表添加已有文件)则清空,不显示价格。
+      window.applyCommandPrice(data);
+      window.updateLastCommandInfo();
+      window.saveLastCommand();
+    }
+
+    /**
+     * 上传单个文件的完整流程:大小校验 -> FormData -> /upload_file ->
+     * 成功则加入文件列表并写命令行。供"加号选文件"和"粘贴截图"共用。
+     * @param {File} file 待上传文件
+     */
+    async function uploadFile(file) {
+      if (!file) return;
+
+      // 大小校验:超 50MB 直接拒绝,不发请求
+      if (file.size > MAX_FILE_SIZE) {
+        reportUpload('error', `文件「${file.name}」超过 50MB,上传失败`);
+        return;
+      }
+
+      // 上传期间不锁控件,允许并行上传多个文件
+      try {
+        const form = new FormData();
+        form.append('file', file);              // 字段名固定 file
+        form.append('save_type', 'local');      // 存储类型,固定 local
+        form.append('task_name', window.taskName); // 当前任务名
+        // voicefrom:区分触发上传的按钮/区域(pcweb.producer.{component})
+        form.append('voicefrom', `pcweb.producer.${ID.component}`);
+        const res = await fetch(`${window.API_BASE}/upload_file`, {
+          method: 'POST',
+          body: form // 不手动设 Content-Type,浏览器会带 boundary
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        // 兼容返回结构:url 可能在顶层 url,也可能在 data.url
+        const url = data?.url || data?.data?.url || data?.data;
+        if (data?.code !== undefined && data.code !== 0) {
+          throw new Error(data.message || `业务错误 code=${data.code}`);
+        }
+        if (typeof url !== 'string' || !url) {
+          throw new Error('返回数据缺少 url');
+        }
+        // 成功:加入列表(按 url 去重),并在命令行给出成功提示
+        addUploadedFile(file.name, url);
+        reportUpload('success', `文件「${file.name}」上传成功`, data);
+      } catch (err) {
+        console.error('文件上传失败:', err);
+        reportUpload('error', `文件「${file.name}」上传失败`);
+      }
+    }
+
+    // + 按钮 -> 打开系统文件框
+    if (uploadBtn && fileInput) {
+      uploadBtn.addEventListener('click', () => {
+        // 先清空 value:否则连续选同一个文件不会触发 change
+        fileInput.value = '';
+        fileInput.click();
+      });
+
+      fileInput.addEventListener('change', () => {
+        const file = fileInput.files && fileInput.files[0];
+        if (file) uploadFile(file);
+      });
+    }
+
+    // ============================================================
+    // 粘贴上传:聚焦关联文本框后按粘贴快捷键(Ctrl/Cmd+V),
+    //   若剪贴板里有截图 / 图片,则自动当作上传文件处理。
+    //   - 文件名统一改为 piccut_{时间戳}.{后缀},因为剪贴板图片
+    //     原始名通常是无意义的 image.png。
+    //   - 其余流程(校验 / 上传 / 加入列表 / 命令行提示)与加号上传一致。
+    //   - 监听文本框自身的 paste 事件:该事件只在文本框聚焦时触发,
+    //     天然满足"点击了文本框之后"的前提,无需另记焦点状态。
+    // ============================================================
+    const pasteTargetInput = document.getElementById(ID.inputId);
+    if (pasteTargetInput) {
+      /** 按 MIME 类型推导图片后缀,未知则回退 png。 */
+      function extFromMime(mime) {
+        const map = {
+          'image/png': 'png', 'image/jpeg': 'jpg', 'image/jpg': 'jpg',
+          'image/gif': 'gif', 'image/webp': 'webp', 'image/bmp': 'bmp',
+          'image/svg+xml': 'svg'
+        };
+        return map[mime] || 'png';
+      }
+
+      /**
+       * 把图片 Blob 转成 JPG,以减小体积(粘贴的截图通常是无压缩 PNG)。
+       * 流程:Blob -> <img> 解码 -> 画到 canvas -> canvas.toBlob(jpeg)。
+       * - JPG 不支持透明,先在 canvas 上铺白底,避免透明区域变黑。
+       * - quality 0.85:体积与画质的平衡点。
+       * - 任一步骤失败(解码失败 / toBlob 不支持等)都回退原 Blob,
+       *   保证转换出问题时不影响正常上传。
+       * @param {Blob} blob 原始图片数据
+       * @returns {Promise<Blob>} 转换后的 JPG;失败时为原 blob
+       */
+      function convertToJpeg(blob) {
+        return new Promise((resolve) => {
+          const url = URL.createObjectURL(blob);
+          const img = new Image();
+          img.onload = () => {
+            try {
+              const canvas = document.createElement('canvas');
+              canvas.width = img.naturalWidth;
+              canvas.height = img.naturalHeight;
+              const ctx = canvas.getContext('2d');
+              // 先铺白底:JPG 无透明通道,不铺底透明处会变黑
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(0, 0, canvas.width, canvas.height);
+              ctx.drawImage(img, 0, 0);
+              canvas.toBlob((jpgBlob) => {
+                URL.revokeObjectURL(url);
+                // toBlob 失败会回传 null,此时回退原图
+                resolve(jpgBlob || blob);
+              }, 'image/jpeg', 0.85);
+            } catch (err) {
+              console.error('截图转 JPG 失败,使用原图上传:', err);
+              URL.revokeObjectURL(url);
+              resolve(blob);
+            }
+          };
+          // 图片解码失败(数据损坏等)也回退原图
+          img.onerror = () => {
+            console.error('截图解码失败,使用原图上传');
+            URL.revokeObjectURL(url);
+            resolve(blob);
+          };
+          img.src = url;
+        });
+      }
+
+      pasteTargetInput.addEventListener('paste', async (e) => {
+        const items = (e.clipboardData || window.clipboardData)?.items;
+        if (!items) return;
+        // 在剪贴板各项里找第一个图片类型
+        let imageItem = null;
+        for (let i = 0; i < items.length; i++) {
+          if (items[i].type && items[i].type.indexOf('image/') === 0) {
+            imageItem = items[i];
+            break;
+          }
+        }
+        // 没有图片 -> 不拦截,让浏览器正常粘贴文字
+        if (!imageItem) return;
+
+        // 有图片:阻止默认行为,避免图片数据/乱码被插进输入框
+        e.preventDefault();
+        const blob = imageItem.getAsFile();
+        if (!blob) return;
+
+        // 上传前先把截图转成 JPG 减小体积;转换失败会回退为原 blob。
+        // 已经是 JPG 的不必再转。
+        let finalBlob = blob;
+        if (blob.type !== 'image/jpeg' && blob.type !== 'image/jpg') {
+          finalBlob = await convertToJpeg(blob);
+        }
+
+        // 剪贴板图片原始名无意义,统一重命名为 piccut_{时间戳}.{后缀};
+        // 后缀依据转换后的实际类型推导(转成功是 jpg,回退则随原类型)。
+        // 用 File 重新包装(Blob 无法直接改名),File.name 即上传用文件名。
+        const ext = extFromMime(finalBlob.type);
+        const renamed = new File([finalBlob], `piccut_${Date.now()}.${ext}`,
+                                 { type: finalBlob.type });
+        uploadFile(renamed);
+      });
+    }
+
+    // ============================================================
+    // 历史文件弹窗(悬停加号触发)
+    //   - 鼠标移入 #upload-wrap -> 显示弹窗;数据只在第一次悬停时拉取一次,
+    //     之后悬停只展示已缓存内容
+    //   - 鼠标移出 / 点击弹窗外部 -> 关闭
+    //   - 点击列表里的文件按钮 -> 把该文件加进 uploadedFiles(与上传成功同效果),
+    //     若 url 已存在则跳过,不影响现有列表
+    // ============================================================
+    const uploadWrap     = document.getElementById(ID.uploadWrapId);
+    const uploadHistory  = document.getElementById(ID.uploadHistoryId);
+    const historyWholeEl = document.getElementById(ID.historyWholeId);
+    const historyTaskEl  = document.getElementById(ID.historyTaskId);
+    const historyPreview    = document.getElementById(ID.historyPreviewId);
+    const historyPreviewImg = document.getElementById(ID.historyPreviewImgId);
+    // 图片右侧的信息块(大小 / 长宽 / 后缀);老 HTML 未加该块时为 null,
+    // 后续逻辑均做存在性判断,保证向后兼容。
+    const historyPreviewMeta = document.getElementById(ID.historyPreviewMetaId);
+
+    // 图片加载失败(404 / 防盗链等)时隐藏图片本身,避免露出破图图标;
+    // 预览区容器仍固定占位(高度不变),只是图片不显示。
+    if (historyPreviewImg) {
+      historyPreviewImg.addEventListener('error', () => {
+        historyPreviewImg.style.visibility = 'hidden';
+      });
+    }
+
+    /** 从文件名 / url 中取后缀(大写,不含点);取不到返回 '未知'。 */
+    function getFileExt(name) {
+      if (!name) return '未知';
+      // 去掉 url 上可能的查询串 / 锚点,只看路径最后一段
+      const clean = String(name).split(/[?#]/)[0];
+      const seg = clean.substring(clean.lastIndexOf('/') + 1);
+      const dot = seg.lastIndexOf('.');
+      // 没有点,或点在首位(隐藏文件无扩展名)都视为未知
+      if (dot <= 0 || dot === seg.length - 1) return '未知';
+      return seg.substring(dot + 1).toUpperCase();
+    }
+
+    /**
+     * 格式化文件大小,兼容后端 file_size 的两种返回形式:
+     *   1) 纯字节数(数字或纯数字字符串,如 204800 / "204800")
+     *      -> 按 B / KB / MB 换算。
+     *   2) 已带单位的字符串(如 "200KB"、"1.5 MB"、"200 K")
+     *      -> 视为已是可读文本,去掉多余空格后原样展示。
+     * 取不到有效值时返回 '未知'。
+     */
+    function formatFileSize(raw) {
+      if (raw == null || raw === '') return '未知';
+      const str = String(raw).trim();
+      // 情况 2:含非数字/小数点字符 -> 认为是带单位的字符串,直接用
+      if (/[^0-9.]/.test(str)) return str;
+      // 情况 1:纯数字 -> 按字节换算
+      const n = Number(str);
+      if (!isFinite(n) || n <= 0) return '未知';
+      if (n < 1024) return `${n} B`;
+      if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+      return `${(n / 1024 / 1024).toFixed(1)} MB`;
+    }
+
+    /**
+     * 渲染图片右侧的信息块:大小、长×宽、后缀。
+     * - 后缀:从 filename 截取,不依赖后端。
+     * - 大小:直接取后端返回的 file_size 字段(字节数)。
+     * - 长宽:图片是 <img> 异步加载的,这里先占位"加载中…",
+     *         真正的像素值在 img 的 load 回调里用 naturalWidth/Height 补全。
+     * 文字样式用内联 style:不依赖 Tailwind 类是否编译,确保一定可见。
+     */
+    function renderPreviewMeta(item) {
+      if (!historyPreviewMeta) return;
+      const ext  = getFileExt(item.filename || item.url);
+      const size = formatFileSize(item.file_size);
+      const labelStyle = 'color:#9ca3af;';            // 灰色标签
+      const rowStyle   = 'margin-bottom:2px;color:#374151;'; // 深灰文字
+      historyPreviewMeta.innerHTML =
+        `<div style="${rowStyle}"><span style="${labelStyle}">大小:</span>${size}</div>` +
+        `<div style="${rowStyle}"><span style="${labelStyle}">尺寸:</span>` +
+          `<span data-preview-dim>加载中…</span></div>` +
+        `<div style="${rowStyle}"><span style="${labelStyle}">格式:</span>${ext}</div>`;
+    }
+
+    // 把一个文件加入 uploadedFiles,按 url 去重。返回是否真的加入。
+    function addUploadedFile(name, url) {
+      if (!url) return false;
+      // url 已在列表里 -> 跳过,不影响现有文件列表
+      if (uploadedFiles.some(f => f.url === url)) return false;
+      uploadedFiles.push({ name: name || url, url });
+      renderUploadedFiles();
+      return true;
+    }
+
+    if (uploadWrap && uploadHistory) {
+
+      // 渲染一列文件按钮
+      function renderHistoryColumn(containerEl, list) {
+        containerEl.innerHTML = '';
+        if (!list || !list.length) {
+          containerEl.innerHTML = '<div class="text-xs text-gray-400">暂无文件</div>';
+          return;
+        }
+        list.forEach(item => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.textContent = item.filename || item.url;
+          btn.title = item.filename || item.url;
+          btn.className = 'text-left text-xs px-2 py-1.5 rounded border border-gray-200 ' +
+                          'text-gray-700 hover:bg-indigo-50 hover:border-indigo-300 ' +
+                          'transition-colors truncate';
+          // flex 列容器设了 max-height 后,子项默认会被压缩以塞进容器
+          // (flex-shrink:1),导致超 5 条也不滚动而是被压扁。
+          // 禁止压缩 -> 超出部分溢出 -> 触发容器 overflow-y:auto 滚动。
+          btn.style.flexShrink = '0';
+          btn.addEventListener('click', () => {
+            const added = addUploadedFile(item.filename, item.url);
+            // 已存在则给个温和提示,新增则提示成功
+            if (added) {
+              reportUpload('success', `已添加文件「${item.filename || item.url}」`);
+            }
+          });
+          // 悬停预览:依据接口返回的 file_type 判断,
+          // 仅 file_type === '图片' 时在按钮区顶部显示预览;
+          // file_type 不存在或为其它类型(音频/视频/文档/其他)都不预览。
+          if (item.file_type === '图片') {
+            btn.addEventListener('mouseenter', () => {
+              // 预览区始终固定占位(高度恒定),悬停只填充内容、不切显隐。
+              // 先渲染右侧信息块(大小 / 后缀立即可得,尺寸先占位)
+              renderPreviewMeta(item);
+              // 图片加载完成后,用真实像素补全"尺寸"一行。
+              // 用 onload 而非提前读 naturalWidth:换 src 后尺寸不会马上就绪。
+              historyPreviewImg.onload = () => {
+                if (historyPreviewMeta) {
+                  const dimEl = historyPreviewMeta.querySelector('[data-preview-dim]');
+                  if (dimEl) {
+                    dimEl.textContent =
+                      `${historyPreviewImg.naturalWidth} × ${historyPreviewImg.naturalHeight}`;
+                  }
+                }
+              };
+              historyPreviewImg.src = item.url;
+              // 图片可见(加载失败时由 error 处理器隐藏 img 本身)
+              historyPreviewImg.style.visibility = 'visible';
+            });
+            btn.addEventListener('mouseleave', () => {
+              // 移出只清空内容,预览区容器仍在、高度不变(留空)
+              historyPreviewImg.removeAttribute('src');
+              historyPreviewImg.style.visibility = 'hidden';
+              historyPreviewImg.onload = null;
+              if (historyPreviewMeta) historyPreviewMeta.innerHTML = '';
+            });
+          }
+          containerEl.appendChild(btn);
+        });
+        // 高度限制(最多 5 条、超出滚动)由 CSS 控制:
+        // 列容器在 HTML 上写死 max-height + overflow-y:auto,
+        // 渲染即生效,不依赖 JS 读取 offsetHeight(避免元素未可见时读到 0)。
+      }
+
+      // historyLoading:请求进行中标志,防止首次请求未返回前
+      // 鼠标反复移入移出触发重复请求
+      let historyLoading = false;
+
+      // 拉取历史文件数据并渲染。成功后置 historyLoaded,失败保持 false 以便重试。
+      async function loadHistory() {
+        if (historyLoading) return;
+        historyLoading = true;
+        // 先给个加载态
+        historyWholeEl.innerHTML = '<div class="text-xs text-gray-400">加载中…</div>';
+        historyTaskEl.innerHTML  = '<div class="text-xs text-gray-400">加载中…</div>';
+        try {
+          const res = await fetch(
+            `${window.API_BASE}/get_upload_file_list?task_name=${encodeURIComponent(window.taskName)}`
+          );
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = await res.json();
+          if (data?.code !== 0) throw new Error(data?.message || `code=${data?.code}`);
+          renderHistoryColumn(historyWholeEl, data?.data?.whole_list || []);
+          renderHistoryColumn(historyTaskEl,  data?.data?.task_list  || []);
+          historyLoaded = true; // 仅成功才标记,避免失败后再不重试
+          // 数据渲染后弹窗高度可能变化(此前是"加载中…"占位高度);
+          // floating 模式下若弹窗当前打开,按新高度重新定位一次,
+          // 保证"顶部对齐窗口"判断用的是真实高度。
+          if (ID.floating && isHistoryOpen()) positionFloating();
+        } catch (err) {
+          console.error('获取历史文件列表失败:', err);
+          const errHtml = '<div class="text-xs text-red-500">加载失败</div>';
+          historyWholeEl.innerHTML = errHtml;
+          historyTaskEl.innerHTML  = errHtml;
+        } finally {
+          historyLoading = false;
+        }
+      }
+
+      // historyLoaded:标记是否已成功拉过数据。
+      // 数据只在第一次悬停时拉取,成功后不再重复拉;
+      // 若首次失败则保持 false,下次悬停会重试。
+      let historyLoaded = false;
+
+      /**
+       * floating 模式:把弹窗用 fixed 定位,左边框对齐加号左边框。
+       * 默认向上弹(底边贴加号上沿);若向上弹会超出视口顶部,则改为
+       * 顶边贴住视口顶部(留 8px 边距)、向下展开,避免弹窗被窗口切掉。
+       * fixed 相对视口定位,不受任何祖先 overflow 裁切,能覆盖到 iframe 上。
+       * 每次打开都重算,以适配滚动 / 窗口缩放 / 文件数变化后的最新位置。
+       */
+      function positionFloating() {
+        const r = uploadBtn.getBoundingClientRect();
+        uploadHistory.style.position = 'fixed';
+        // 外层加一圈透明 padding 作为"鼠标桥接热区",扩大命中范围,
+        // 防止鼠标从加号移向弹窗、或在边缘微动时移出弹窗导致误关。
+        // (白色卡片是内层,外层这圈 padding 透明但能接收 mouseenter。)
+        const PAD = 10;
+        uploadHistory.style.padding = `${PAD}px`;
+        // 左边对齐加号右边框:弹窗在加号右侧展开,不覆盖加号。
+        // 因外层有 PAD 的左 padding,left 向左偏 PAD 抵消,使内层白卡片
+        // 的左边正好贴在加号右边框上(热区则越过加号、桥接住间隙)。
+        uploadHistory.style.left = `${r.right - PAD}px`;
+        uploadHistory.style.right = 'auto';
+        uploadHistory.style.zIndex = '9999'; // 确保盖过右侧 iframe
+
+        const MARGIN = 8; // 贴边时与视口的最小间距
+        // 弹窗实际高度(此时已移除 hidden,可取到 offsetHeight)
+        const popH = uploadHistory.offsetHeight;
+        // 向上弹时弹窗顶边的位置 = 加号顶边 - 弹窗高度。
+        // 因外层有 PAD 的上 padding,内层卡片底边比外层底边高 PAD,
+        // 故 bottom 减去 PAD,让卡片底边仍贴加号上沿(视觉无偏移)。
+        const topIfUp = r.top - popH;
+
+        if (topIfUp >= MARGIN) {
+          // 空间足够:维持向上弹(底边贴加号上沿),弹窗保持自然高度。
+          uploadHistory.style.bottom = `${window.innerHeight - r.top - PAD}px`;
+          uploadHistory.style.top = 'auto';
+        } else {
+          // 向上弹会超出视口顶部:顶边贴住视口顶部、向下展开。
+          // 弹窗仍保持自然高度(标题 + 至多 5 条列表),只是整体下移,
+          // 不被窗口上沿切掉。
+          uploadHistory.style.top = `${MARGIN}px`;
+          uploadHistory.style.bottom = 'auto';
+        }
+      }
+
+      function openHistory() {
+        uploadHistory.classList.remove('hidden');
+        // floating 模式下定位必须在移除 hidden 之后做:
+        // display:none 时 getBoundingClientRect 取不到有效尺寸。
+        if (ID.floating) positionFloating();
+        if (!historyLoaded) loadHistory();
+      }
+      function closeHistory() {
+        uploadHistory.classList.add('hidden');
+      }
+      function isHistoryOpen() {
+        return !uploadHistory.classList.contains('hidden');
+      }
+
+      if (ID.floating) {
+        // floating 模式:弹窗是 fixed 定位,视觉上脱离了 #upload-wrap 盒子,
+        // 鼠标从加号移到弹窗途中会离开容器几何范围。因此不能用容器整体的
+        // mouseleave,改为分别监听加号和弹窗,用短延时判断鼠标是否真的
+        // 离开了"加号 + 弹窗"两个区域(移入对方时取消关闭)。
+        let closeTimer = null;
+        const cancelClose = () => {
+          if (closeTimer) { clearTimeout(closeTimer); closeTimer = null; }
+        };
+        const scheduleClose = () => {
+          cancelClose();
+          // 200ms:给鼠标从加号穿越间隙移到弹窗留足时间,避免中途误关。
+          closeTimer = setTimeout(closeHistory, 200);
+        };
+        uploadBtn.addEventListener('mouseenter', () => { cancelClose(); openHistory(); });
+        uploadBtn.addEventListener('mouseleave', scheduleClose);
+        uploadHistory.addEventListener('mouseenter', cancelClose);
+        uploadHistory.addEventListener('mouseleave', scheduleClose);
+        // 弹窗为 fixed,页面/左栏滚动时它不会跟着加号走,位置会失准,
+        // 所以外部滚动时关闭弹窗更稳妥。但弹窗内部的文件列表本身可滚动,
+        // 那种滚动必须放行——否则在列表里滚动会误把弹窗关掉。
+        // 用 capture 捕获各级滚动容器的滚动,再按 e.target 是否在弹窗内区分。
+        window.addEventListener('scroll', (e) => {
+          if (!isHistoryOpen()) return;
+          // 滚动源在弹窗内部(列表滚动)-> 放行,不关闭
+          if (uploadHistory.contains(e.target)) return;
+          // 外部滚动(页面 / 左栏)-> 关闭
+          closeHistory();
+        }, true);
+      } else {
+        // 默认(absolute)模式:加号与弹窗在同一 #upload-wrap 内,
+        // 鼠标在两者间移动不会离开容器,直接用容器 mouseenter/mouseleave。
+        uploadWrap.addEventListener('mouseenter', openHistory);
+        uploadWrap.addEventListener('mouseleave', closeHistory);
+      }
+
+      // 点击弹窗外部也关闭(移出之外的兜底,例如触屏/键盘场景)。
+      // floating 模式下弹窗虽是 fixed,但 DOM 上仍是 #upload-wrap 的子节点,
+      // uploadWrap.contains 对它依然成立,这里无需区分模式。
+      document.addEventListener('click', (e) => {
+        if (!isHistoryOpen()) return;
+        if (!uploadWrap.contains(e.target)) closeHistory();
+      });
+    }
+
+      // ---- 返回对外接口,供"修改需求"按钮使用 ----
+      return {
+        getFiles: () => uploadedFiles.slice(),   // 返回副本,防外部误改
+        hasFiles: () => uploadedFiles.length > 0,
+        buildLinkBlock: buildFileLinkBlock
+      };
+    };
+
+
+    // ============================================================
+    // 模块 5.9:iframe 日志采集 initIframeLogCollector
+    //   方案 A:父页面注入劫持脚本到 iframe(srcdoc 同源,可直接注入)。
+    //   兼采方案 B 兜底:把劫持脚本字符串前置到 srcdoc HTML 文本最前,
+    //   保证脚本是文档的第一个 <script>、先于一切业务代码执行,不漏早期日志。
+    //
+    //   采集内容:
+    //     - console.log/info/warn/error/debug
+    //     - fetch:url / method / 状态 / 响应预览 / 耗时
+    //     - XMLHttpRequest:同上
+    //     - window.error:脚本错误(消息+文件+行列)
+    //     - unhandledrejection:未捕获的 Promise 拒绝
+    //     - resource_error:图片/脚本/CSS/iframe 等资源加载失败(404、防盗链等);
+    //                      业务 console.log 看不到,只能监听补位
+    //     - click:全局点击事件(捕获阶段),记元素信息 + preventDefault/stopPropagation
+    //             状态。调"为什么点了没反应"必备
+    //   通过 parent.postMessage 回传父页面,在 window.iframeLogCollector 里缓冲。
+    //
+    //   清空触发:
+    //     - 主页面刷新(JS 状态自然清)
+    //     - iframe srcdoc 重新赋值(切到新 iframe 实例,旧日志失去上下文)
+    //     - 用户在「页面日志」弹窗点「清空」
+    //
+    //   公开 API(window.iframeLogCollector):
+    //     getLogs()        -> 当前日志数组(只读副本)
+    //     clearLogs()      -> 清空缓冲
+    //     onUpdate(fn)     -> 订阅"有新日志或被清空"事件;返回取消订阅函数
+    //     wrapHtml(html)   -> 给 srcdoc HTML 前置劫持脚本(renderPageData 用)
+    // ============================================================
+    (function initIframeLogCollector() {
+      // 日志缓冲;主页面 JS 重启即清(不持久化,日志不应跨刷新留存)
+      const logs = [];
+      const MAX_LOGS = 1000; // 上限,防止极端情况下无限累积
+      const subscribers = new Set();
+      // 采集总开关:默认 true(日志打开)—— 进入页面即开始采集;
+      // 用户可在弹窗里点「关闭日志」暂停。iframe 内的劫持脚本一直工作,
+      // 门控放在父页面这边,关闭时仍能收到 message,只是 drop 掉。
+      let enabled = true;
+
+      function notify() { subscribers.forEach(fn => { try { fn(); } catch (e) {} }); }
+
+      function pushLog(entry) {
+        // 容量上限:超出从头丢,新条目仍能进
+        if (logs.length >= MAX_LOGS) logs.shift();
+        logs.push(entry);
+        notify();
+      }
+
+      // 接收 iframe 内劫持脚本通过 postMessage 上报的数据。
+      // 同源场景仍走 postMessage,避免污染父 window 全局、便于统一过滤。
+      // enabled=false 时直接丢弃,实现"暂停采集"语义。
+      window.addEventListener('message', (e) => {
+        const d = e && e.data;
+        if (!d || d.__iframeLog !== 1) return;
+        if (!enabled) return; // 总开关关闭:丢弃
+        pushLog({
+          ts: d.ts || Date.now(),
+          kind: d.kind,      // 'console' / 'fetch' / 'xhr' / 'error' / 'rejection'
+          level: d.level,    // console 时:log/info/warn/error/debug
+          text: d.text || '',
+          detail: d.detail || null
+        });
+      });
+
+      /**
+       * 生成要注入 iframe 的劫持脚本(字符串)。
+       * 必须自包含、纯字符串,因为它会被作为 srcdoc 的一部分由浏览器解析。
+       * 脚本里有 IIFE 隔离作用域,避免污染 iframe 业务全局。
+       */
+      function buildInjectScript() {
+        return [
+          '<script>',
+          '(function(){',
+          // 防重复注入:刷新 srcdoc 时若已 hook 过就跳过
+          'if (window.__hooked) return; window.__hooked = true;',
+
+          // 通用上报:用 postMessage 把数据送到父页面
+          'function send(kind, level, text, detail){',
+          '  try { parent.postMessage({__iframeLog:1, ts:Date.now(), kind:kind, level:level, text:text, detail:detail}, "*"); }',
+          '  catch(e){}',
+          '}',
+
+          // 把任意参数序列化为可读字符串(对象用 JSON,出错回退 toString,限制长度)
+          'function stringify(args){',
+          '  return Array.prototype.map.call(args, function(a){',
+          '    if (a == null) return String(a);',
+          '    if (typeof a === "string") return a;',
+          '    try { var s = JSON.stringify(a); return s == null ? String(a) : s; }',
+          '    catch(e){ try { return String(a); } catch(_){ return "[unserializable]"; } }',
+          '  }).join(" ").slice(0, 4000);', // 单条预览限长 4000 字符
+          '}',
+
+          // 劫持 console
+          '["log","info","warn","error","debug"].forEach(function(lvl){',
+          '  var orig = console[lvl];',
+          '  console[lvl] = function(){',
+          '    try { send("console", lvl, stringify(arguments), null); } catch(e){}',
+          '    return orig.apply(console, arguments);',
+          '  };',
+          '});',
+
+          // 劫持 fetch
+          'if (window.fetch) {',
+          '  var _fetch = window.fetch.bind(window);',
+          '  window.fetch = function(input, init){',
+          '    var url = typeof input === "string" ? input : (input && input.url) || "";',
+          '    var method = (init && init.method) || (typeof input !== "string" && input && input.method) || "GET";',
+          '    var t0 = Date.now();',
+          '    return _fetch(input, init).then(function(res){',
+          '      var dt = Date.now() - t0;',
+          '      send("fetch", "info",',
+          '           method.toUpperCase() + " " + url + " -> " + res.status + " (" + dt + "ms)",',
+          '           {url:url, method:method, status:res.status, durationMs:dt});',
+          '      return res;',
+          '    }, function(err){',
+          '      var dt = Date.now() - t0;',
+          '      send("fetch", "error",',
+          '           method.toUpperCase() + " " + url + " 失败: " + (err && err.message || err) + " (" + dt + "ms)",',
+          '           {url:url, method:method, error:String(err), durationMs:dt});',
+          '      throw err;',
+          '    });',
+          '  };',
+          '}',
+
+          // 劫持 XMLHttpRequest
+          'if (window.XMLHttpRequest) {',
+          '  var _open = XMLHttpRequest.prototype.open;',
+          '  var _send = XMLHttpRequest.prototype.send;',
+          '  XMLHttpRequest.prototype.open = function(method, url){',
+          '    this.__m = method; this.__u = url; this.__t0 = Date.now();',
+          '    return _open.apply(this, arguments);',
+          '  };',
+          '  XMLHttpRequest.prototype.send = function(){',
+          '    var xhr = this;',
+          '    xhr.addEventListener("loadend", function(){',
+          '      var dt = Date.now() - (xhr.__t0 || Date.now());',
+          '      send("xhr", "info",',
+          '           (xhr.__m || "GET").toUpperCase() + " " + (xhr.__u || "") + " -> " + xhr.status + " (" + dt + "ms)",',
+          '           {url:xhr.__u, method:xhr.__m, status:xhr.status, durationMs:dt});',
+          '    });',
+          '    return _send.apply(this, arguments);',
+          '  };',
+          '}',
+
+          // 脚本错误
+          'window.addEventListener("error", function(ev){',
+          '  send("error", "error",',
+          '       (ev.message || "脚本错误") + (ev.filename ? " @ " + ev.filename + ":" + ev.lineno + ":" + ev.colno : ""),',
+          '       {message:ev.message, filename:ev.filename, lineno:ev.lineno, colno:ev.colno});',
+          '});',
+
+          // Promise 未捕获拒绝
+          'window.addEventListener("unhandledrejection", function(ev){',
+          '  var reason = ev.reason;',
+          '  var msg = reason && (reason.message || String(reason)) || "未捕获的 Promise 拒绝";',
+          '  send("rejection", "error", msg, {reason:String(reason)});',
+          '});',
+
+          // 资源加载错误(img/script/link/iframe 等 load 失败)。
+          // 这类错误"只在捕获阶段冒到 window",所以必须用 true(捕获),
+          // 否则收不到。ev.target 是出错的元素本身;ev.target===window 时
+          // 是脚本错误(已由上方冒泡监听处理),过滤掉避免重复。
+          'window.addEventListener("error", function(ev){',
+          '  var t = ev.target;',
+          '  if (!t || t === window) return;',
+          '  var tag = (t.tagName || "").toLowerCase();',
+          '  var url = t.src || t.href || "";',
+          '  send("resource_error", "error",',
+          '       "资源加载失败 <" + tag + "> " + url,',
+          '       {tag:tag, url:url});',
+          '}, true);',
+
+          // 全局点击事件(捕获阶段,先于任何 stopPropagation 拿到)。
+          // 用 setTimeout 0 在事件传播结束后读 defaultPrevented,
+          // 这样能反映出"是否被某个处理器调了 preventDefault"。
+          // 类似地,cancelBubble(等价于 stopPropagation 调过)也是事后读。
+          'document.addEventListener("click", function(ev){',
+          '  var t = ev.target;',
+          '  if (!t || !t.tagName) return;',
+          '  var tag = t.tagName.toLowerCase();',
+          // 元素文本预览:最多 30 字,过滤换行,避免日志条目过长
+          '  var txt = (t.textContent || "").replace(/\\s+/g, " ").trim().slice(0, 30);',
+          '  var id  = t.id ? "#" + t.id : "";',
+          '  var cls = t.className && typeof t.className === "string"',
+          '            ? "." + t.className.split(/\\s+/).filter(Boolean).slice(0,2).join(".")',
+          '            : "";',
+          // isTrusted 区分真实点击 vs 代码合成点击(框架/动效库偶尔模拟 click)
+          '  var trusted = ev.isTrusted;',
+          // 事件传播完后异步读最终状态:此时所有处理器都跑完了,
+          // defaultPrevented 反映是否有人调过 preventDefault,
+          // cancelBubble 反映是否有人调过 stopPropagation。
+          '  setTimeout(function(){',
+          '    var prevented = ev.defaultPrevented;',
+          '    var stopped   = ev.cancelBubble;',
+          '    var flags = [];',
+          '    if (!trusted) flags.push("合成");',
+          '    if (prevented) flags.push("preventDefault");',
+          '    if (stopped)   flags.push("stopPropagation");',
+          '    var flagStr = flags.length ? " [" + flags.join(",") + "]" : "";',
+          '    send("click", "info",',
+          '         "click <" + tag + id + cls + ">" + (txt ? " \\"" + txt + "\\"" : "") + flagStr,',
+          '         {tag:tag, id:t.id||"", className:typeof t.className==="string"?t.className:"", text:txt,',
+          '          trusted:trusted, defaultPrevented:prevented, stopPropagation:stopped,',
+          '          x:ev.clientX, y:ev.clientY});',
+          '  }, 0);',
+          '}, true);',
+
+          // ===== 文字点选拾取器(父页面通过 postMessage __iframePickCmd 开关) =====
+          // 开启后:hover 用浮层高亮元素、点击拦截默认行为并把"原文+定位"回传父页面,
+          // ESC 退出。浮层用 fixed + 极大 z-index,不挤动布局、不被内容遮挡。
+          'var __pk = { on:false, ov:null };',
+          'function pkOv(){',
+          '  if (__pk.ov) return __pk.ov;',
+          '  var o = document.createElement("div");',
+          '  o.style.cssText = "position:fixed;z-index:2147483647;pointer-events:none;border:2px solid #3b82f6;background:rgba(59,130,246,0.15);border-radius:2px;display:none;box-sizing:border-box;";',
+          '  (document.body||document.documentElement).appendChild(o);',
+          '  __pk.ov = o; return o;',
+          '}',
+          // 定位:从目标元素到 body 的 nth-of-type 路径选择器,用于消除同文多处歧义
+          'function pkLoc(el){',
+          '  var parts = [];',
+          '  while (el && el.nodeType===1 && el.tagName.toLowerCase()!=="html"){',
+          '    var tag = el.tagName.toLowerCase();',
+          '    var idx = 1, sib = el;',
+          '    while ((sib = sib.previousElementSibling)){ if (sib.tagName===el.tagName) idx++; }',
+          '    parts.unshift(tag + ":nth-of-type(" + idx + ")");',
+          '    if (tag==="body") break;',
+          '    el = el.parentNode;',
+          '  }',
+          '  return parts.join(" > ");',
+          '}',
+          'function pkMove(e){',
+          '  if (!__pk.on) return;',
+          '  var el = e.target;',
+          '  if (!el || el.nodeType!==1 || el===__pk.ov){ pkOv().style.display="none"; return; }',
+          '  var r = el.getBoundingClientRect();',
+          '  var o = pkOv();',
+          '  o.style.display="block"; o.style.left=r.left+"px"; o.style.top=r.top+"px";',
+          '  o.style.width=r.width+"px"; o.style.height=r.height+"px";',
+          '}',
+          'function pkClick(e){',
+          '  if (!__pk.on) return;',
+          '  e.preventDefault(); e.stopPropagation();',
+          '  var el = e.target; if (!el || el.nodeType!==1) return;',
+          '  var text = (el.textContent||"").replace(/\\s+/g," ").trim().slice(0,200);',
+          '  var loc = pkLoc(el);',
+          '  try { parent.postMessage({__iframePick:1, picked:1, text:text, locator:loc}, "*"); } catch(_){}',
+          '  pkSet(false);',
+          '}',
+          'function pkKey(e){ if (__pk.on && e.key==="Escape"){ pkSet(false); try{ parent.postMessage({__iframePick:1, closed:1}, "*"); }catch(_){} } }',
+          'function pkSet(on){',
+          '  if (__pk.on===on) return; __pk.on = on;',
+          '  if (on){',
+          '    document.addEventListener("mousemove", pkMove, true);',
+          '    document.addEventListener("click", pkClick, true);',
+          '    document.addEventListener("keydown", pkKey, true);',
+          '    document.documentElement.style.cursor="crosshair";',
+          '  } else {',
+          '    document.removeEventListener("mousemove", pkMove, true);',
+          '    document.removeEventListener("click", pkClick, true);',
+          '    document.removeEventListener("keydown", pkKey, true);',
+          '    document.documentElement.style.cursor="";',
+          '    if (__pk.ov) __pk.ov.style.display="none";',
+          '  }',
+          '}',
+          'window.addEventListener("message", function(e){',
+          '  var d = e && e.data; if (!d || d.__iframePickCmd!==1) return;',
+          '  pkSet(!!d.on);',
+          '}, false);',
+
+          '})();',
+          '<\/script>'
+        ].join('');
+      }
+
+      /**
+       * 给 srcdoc 的 HTML 前置劫持脚本。优先插到 <head> 后,使其成为文档最早执行
+       * 的 script;若没有 <head>,就直接放在最前面(浏览器对前置 script 也宽容)。
+       */
+      function wrapHtml(html) {
+        if (typeof html !== 'string' || !html) return html;
+        const inject = buildInjectScript();
+        // 找到 <head ...> 标签结束位置(case-insensitive),把脚本插在它之后
+        const m = html.match(/<head[^>]*>/i);
+        if (m) {
+          const idx = m.index + m[0].length;
+          return html.slice(0, idx) + inject + html.slice(idx);
+        }
+        // 没有 <head>,直接前置
+        return inject + html;
+      }
+
+      /**
+       * 把当前缓冲的日志格式化为纯文本(时间 + 类型标签 + 内容,逐行)。
+       * 与「页面日志」弹窗渲染的可视化文本一致,方便发送给后端时使用。
+       * 缓冲为空时返回空字符串(调用方决定是否要加占位)。
+       */
+      function getFormattedText() {
+        if (logs.length === 0) return '';
+        return logs.map(it => {
+          const ts  = new Date(it.ts);
+          const pad = n => String(n).padStart(2, '0');
+          const t   = `${pad(ts.getHours())}:${pad(ts.getMinutes())}:${pad(ts.getSeconds())}`;
+          const lbl = it.kind === 'console'        ? `[${(it.level || 'log').toUpperCase()}]`
+                    : it.kind === 'fetch'          ? '[FETCH]'
+                    : it.kind === 'xhr'            ? '[XHR]'
+                    : it.kind === 'error'          ? '[ERROR]'
+                    : it.kind === 'rejection'      ? '[REJECT]'
+                    : it.kind === 'resource_error' ? '[RES]'
+                    : it.kind === 'click'          ? '[CLICK]'
+                    : `[${(it.kind || 'log').toUpperCase()}]`;
+          return `${t} ${lbl} ${it.text || ''}`;
+        }).join('\n');
+      }
+
+      window.iframeLogCollector = {
+        getLogs:    () => logs.slice(),
+        clearLogs:  () => { logs.length = 0; notify(); },
+        onUpdate:   (fn) => { subscribers.add(fn); return () => subscribers.delete(fn); },
+        wrapHtml:   wrapHtml,
+        getFormattedText: getFormattedText,
+        // 总开关:setEnabled(true) 开始采集,setEnabled(false) 暂停采集。
+        // 状态变化时通知订阅者,让 UI 同步刷新按钮文字。
+        setEnabled: (v) => {
+          const nv = !!v;
+          if (enabled === nv) return;
+          enabled = nv;
+          notify();
+        },
+        isEnabled: () => enabled
+      };
+    })();
+
+
+    // ============================================================
+    // 模块 5.10:iframe 文字点选拾取 initIframePicker
+    //   父页面侧控制器:开/关 iframe 内的点选模式(向其发 __iframePickCmd),
+    //   接收选中结果(__iframePick),把"原文 + 定位"按模板【覆盖】写入
+    //   修改需求输入框(#new_query),用户补"新内容"后照常走「修改需求」。
+    //   单例;onChange 供 UI(底部「点选」开关)同步按钮状态。
+    // ============================================================
+    window.initIframePicker = function () {
+      if (window.iframePicker) return window.iframePicker;
+      const subs = [];
+      let on = false;
+      function iframeWin() {
+        const f = document.getElementById('content-iframe');
+        return f && f.contentWindow;
+      }
+      function notify() { subs.forEach(fn => { try { fn(on); } catch (e) {} }); }
+      function sendCmd(v) {
+        const w = iframeWin();
+        try { w && w.postMessage({ __iframePickCmd: 1, on: v }, '*'); } catch (e) {}
+      }
+      function set(v) {
+        v = !!v;
+        if (on === v) return;
+        on = v;
+        sendCmd(v);
+        notify();
+      }
+      // 接收 iframe 拾取脚本回传:选中(picked)或退出(closed)
+      window.addEventListener('message', (e) => {
+        const d = e && e.data;
+        if (!d || d.__iframePick !== 1) return;
+        if (d.picked) {
+          const el = document.getElementById('new_query');
+          if (el) {
+            // 覆盖写入:原文 + 定位辅助信息,用户补"新内容"
+            el.value = '把以下文字修改为：\n原文：' + (d.text || '') +
+                       '\n定位：' + (d.locator || '') +
+                       '\n新内容：（在此填写）';
+            el.focus();
+            try { el.setSelectionRange(el.value.length, el.value.length); } catch (_) {}
+            // 派发 input 让字数计数器等监听同步
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+          }
+          on = false; notify();   // 选中即退出点选模式
+        } else if (d.closed) {
+          on = false; notify();   // iframe 内 ESC 退出
+        }
+      });
+      window.iframePicker = {
+        enable:  () => set(true),
+        disable: () => set(false),
+        toggle:  () => set(!on),
+        isOn:    () => on,
+        onChange: (fn) => { if (typeof fn === 'function') subs.push(fn); }
+      };
+      return window.iframePicker;
+    };
+
+
+    // ============================================================
+    // 模块 6:首屏数据 initPageData
+    //   - 同时填充三个 Markdown 区块、错误告警条、版本信息条和 iframe
+    //   - 各子模块负责自己的渲染函数(renderErrorInfo / renderVersionInfo 等),
+    //     在它们各自的 ejs 里挂到 window,此处直接调用
+    // ============================================================
+
+    /**
+     * 用 /fun 接口返回的单条数据渲染整个页面。
+     * 被 initPageData(首屏)和 refreshPageData(操作成功后刷新)共用。
+     *
+     * @param {Object} item /fun 接口 data 数组的第一项
+     */
+    window.renderPageData = function (item) {
+      const queryMd    = document.getElementById('query-markdown');
+      const techDocMd  = document.getElementById('techdoc-markdown');
+      const showInfoMd = document.getElementById('showinfo-markdown');
+      const iframe     = document.getElementById('content-iframe');
+
+      // 缓存后端返回的 target_type,供后续所有 delay_say 请求使用。
+      // 后端未返回时回退到 'app',保持与历史行为一致。
+      window.targetType = item.target_type || 'app';
+      window.renderMarkdown(queryMd, item.query);
+      // tech_doc 也是 Markdown,直接复用同一份 fun 接口数据,不另发请求
+      window.renderMarkdown(techDocMd, item.tech_doc);
+      window.renderMarkdown(showInfoMd, item.html_show_info);
+      // 错误告警 / 版本信息块的渲染函数由各自的子模块挂上来,
+      // 这里调用前做存在性检查,避免某个子模块被移除时整个 init 崩掉
+      if (typeof window.renderErrorInfo === 'function') {
+        window.renderErrorInfo(item.error_info);
+      }
+      // 警告告警块(黄色,非必须修复的问题)与 error 块同源 ejs,
+      // 同样做存在性检查后调用,使 warn_info 随 fun 数据一起刷新。
+      if (typeof window.renderWarnInfo === 'function') {
+        window.renderWarnInfo(item.warn_info);
+      }
+      if (typeof window.renderVersionInfo === 'function') {
+        window.renderVersionInfo(item.version_info);
+      }
+      // thought 文本块(「想法」弹窗内)的渲染函数由 bottom-action-bar.ejs 挂上,
+      // 这里同样做存在性检查后调用,使 thought 内容随 fun 数据一起刷新。
+      // 同时把值缓存到 window.lastThought:万一 renderIdeaThought 还没注册
+      // (脚本加载时序),想法弹窗初始化时可从这里兜底取最新值。
+      window.lastThought = item.thought == null ? '' : String(item.thought);
+      if (typeof window.renderIdeaThought === 'function') {
+        window.renderIdeaThought(item.thought);
+      }
+
+      // 任务状态(「状态」按钮悬停弹窗里的选中项)同上:缓存 + 调挂载函数
+      window.lastTaskState = item.state == null ? '' : String(item.state);
+      if (typeof window.renderTaskState === 'function') {
+        window.renderTaskState(item.state);
+      }
+      // srcdoc 直接用字符串作为 iframe 的 HTML。
+      // 给 HTML 前置一段劫持脚本,采集 iframe 内的 console / fetch / XHR / 错误,
+      // 通过 postMessage 回传父页面(详见 initIframeLogCollector)。
+      // iframe 重新赋值意味着新文档,旧日志失去上下文,先清空。
+      if (item.html && iframe) {
+        if (window.iframeLogCollector) window.iframeLogCollector.clearLogs();
+        iframe.srcdoc = window.iframeLogCollector
+          ? window.iframeLogCollector.wrapHtml(item.html)
+          : item.html;
+      }
+    };
+
+    /**
+     * 拉取一次 /fun 数据。成功返回 data 数组的第一项,失败/无数据返回 null。
+     * 抽成独立函数,供首屏与"操作成功后刷新"复用。
+     */
+    window.fetchFunData = async function () {
+      // encodeURIComponent 防止 task_name 含特殊字符(中文/&/空格)破坏 URL
+      const res = await fetch(`${window.API_BASE}/fun?task_name=${encodeURIComponent(window.taskName)}`);
+      const data = await res.json();
+      // 后端约定:code === 0 表示成功,data 是数组,这里取第一项
+      if (data.code === 0 && data.data && data.data.length) {
+        return data.data[0];
+      }
+      return null;
+    };
+
+    /**
+     * 初始化页面:通过 task_name 拉取该任务的初始数据,
+     * 包括需求 Markdown、技术文档、解析信息、错误告警、版本信息,以及右侧 iframe 的 HTML。
+     */
+    window.initPageData = async function () {
+      try {
+        const item = await window.fetchFunData();
+        if (item) window.renderPageData(item);
+      } catch (err) {
+        // 网络异常或 JSON 解析失败时只打日志,不打断页面
+        console.error('初始化数据失败:', err);
+      }
+    };
+
+    /**
+     * 操作成功后刷新页面数据:再请求一次 /fun 并重渲染整个页面
+     * (与 location.reload() 等效,但不丢失前端状态、无白屏闪烁)。
+     * 「想法」按钮提交成功后调用它来更新页面内容(含 thought 文本块)。
+     *
+     * @returns {Promise<boolean>} 是否刷新成功
+     */
+    window.refreshPageData = async function () {
+      try {
+        const item = await window.fetchFunData();
+        if (item) {
+          window.renderPageData(item);
+          return true;
+        }
+        return false;
+      } catch (err) {
+        console.error('刷新页面数据失败:', err);
+        return false;
+      }
+    };
+
+
+    // ============================================================
+    // 模块 7:推荐列表通用逻辑("功能设计灵感" + "问题和技术分析" 共用)
+    //   - renderRecommendList:把后端返回的数组渲染为按钮 + 复制按钮
+    //   - fetchAndRenderRecommend:拉接口 + 渲染 + 出错兜底
+    //   两块共用同一个后端接口 /recommend_advice,差异由 advice_command 区分:
+    //     功能设计灵感   -> advice_command = "功能修改建议"
+    //     问题和技术分析 -> advice_command = "技术修改建议"
+    // ============================================================
+
+    /**
+     * 把推荐列表渲染成按钮,每个按钮点击效果 = 修改需求(modify_query)。
+     * 按钮文字格式:"{feature}: {modify_query}",超长自动换行(不截断)。
+     *
+     * @param {HTMLElement} containerEl 按钮容器(recommend-list 或 check-list)
+     * @param {Array<{feature: string, modify_query: string, display?: string}>} items
+     *        display:简化后覆盖的显示文本(可选),有则优先用它展示
+     * @param {string} displayPrefix 状态行里显示名的前缀,如 "推荐" / "检查"
+     * @param {Object} [opts]
+     * @param {Object} [opts.simplify] 传入则为每行渲染「复制 / 简化」上下两按钮
+     *        (仅「问题和技术分析」区用);不传则沿用原图标复制按钮。
+     *        { component:string, buildBaseContend:Function, cacheKey?:string }
+     */
+    window.renderRecommendList = function (containerEl, items, displayPrefix, opts) {
+      opts = opts || {};
+      const simplify = opts.simplify || null;
+      // 缓存 key:用于持久化选项的"已用禁用"状态(成功点击后/被修改后写回)。
+      // 优先用 opts.cacheKey(recommend/check 都会传),兼容旧的 simplify.cacheKey。
+      const cacheKey = opts.cacheKey || (simplify && simplify.cacheKey) || null;
+      containerEl.innerHTML = '';
+      if (!items || !items.length) {
+        containerEl.innerHTML = '<div class="text-sm text-gray-400">暂无推荐</div>';
+        return;
+      }
+      items.forEach(item => {
+        // 安全兜底:缺 modify_query 没法点击发送,跳过
+        if (!item || !item.modify_query) return;
+
+        // 每一行:主按钮 + 右侧按钮区
+        const row = document.createElement('div');
+        row.className = 'flex items-stretch gap-1';
+
+        // 主按钮:保留原有点击逻辑
+        const btn = document.createElement('button');
+        // 显示文本:优先用简化覆盖后的 display,否则用 "feature: modify_query"
+        const baseText = item.feature
+          ? `${item.feature}: ${item.modify_query}`
+          : item.modify_query;
+        // currentText 闭包:复制 / 再次简化都基于这份"最新显示文本"
+        let currentText = item.display || baseText;
+        btn.textContent = currentText;
+        // 关键样式:
+        //   - flex-1 + min-w-0: 在 flex 行里占满剩余宽度且允许收缩,避免长文本撑爆
+        //   - whitespace-normal / break-words: 允许换行
+        //   - text-left + leading-snug: 多行时左对齐、行距紧凑
+        //   - disabled:cursor-not-allowed: 已点击后只换鼠标光标,不改外观(产品要求不置灰)
+        btn.className = 'recommend-btn flex-1 min-w-0 text-left text-sm px-3 py-2 rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 transition-colors whitespace-normal break-words leading-snug disabled:cursor-not-allowed';
+        // 已点击成功并持久化的选项(item.used):刷新/重渲染后仍保持禁用
+        if (item.used) {
+          btn.disabled = true;
+          btn.dataset.used = '1';
+        }
+        btn.addEventListener('click', async () => {
+          if (btn.disabled) return;
+          // 乐观禁用:先按"已用"禁用(used 标记让 setControlsDisabled(false) 跳过它,
+          // 不会被请求结束的全局恢复误启用)。
+          btn.disabled = true;
+          btn.dataset.used = '1';
+          const ok = await window.callDelaySay(item.modify_query, true, `${displayPrefix}:` + (item.feature || ''), 'recommend_item');
+          if (!ok) {
+            // 接口失败:恢复可点,允许重试
+            btn.disabled = false;
+            delete btn.dataset.used;
+          } else {
+            // 接口成功:标记并持久化,刷新/重渲染后仍保持禁用,
+            // 直到选项内容刷新(重新拉列表)或被右侧按钮修改时清除。
+            item.used = true;
+            if (cacheKey) window.saveSectionOptions(cacheKey, items);
+          }
+        });
+        row.appendChild(btn);
+
+        if (simplify) {
+          // 「问题和技术分析」区:右侧竖排按钮(复制 + 若干变换动作),固定窄宽
+          const actions = document.createElement('div');
+          actions.className = 'flex flex-col gap-1 flex-shrink-0';
+
+          // 复制(文字版):动态取当前文本,变换后也能复制到最新内容
+          const copyBtn = window.createCopyTextButton(() => currentText);
+          actions.appendChild(copyBtn);
+
+          // 变换动作按钮(简化 / 极端 …):逻辑一致,差异仅在
+          //   label/配色、advice_command、voicefrom(component)。
+          // 共享同一份 currentText 闭包:任意动作成功都会更新它,
+          // 下一次点击(无论哪个按钮)都基于"上次修改后的选项文本"再拼接。
+          // 本项所有动作按钮(简化/极端…)共享一个"忙"状态:
+          // 点其一即禁用全部,二者不能同时点击;请求结束再一起恢复。
+          const actionBtns = [];
+          (simplify.actions || []).forEach(action => {
+            const aBtn = document.createElement('button');
+            actionBtns.push(aBtn);
+            aBtn.type = 'button';
+            aBtn.textContent = action.label;
+            aBtn.title = action.label;
+            // 未指定 className 时用默认样式:空心描边(与复制按钮同款),黄色(amber)
+            aBtn.className = action.className
+              || 'w-16 px-1 py-1 rounded border border-amber-200 text-amber-600 hover:bg-amber-100 transition-colors text-xs leading-tight text-center whitespace-normal break-all disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-transparent';
+            aBtn.addEventListener('click', async (e) => {
+              e.stopPropagation();
+              e.preventDefault();
+              if (aBtn.disabled) return;
+              // 点击后禁用本项所有动作按钮(简化/极端互斥,不能同时点),
+              // 请求结束后一起恢复。
+              actionBtns.forEach(b => { b.disabled = true; });
+              // advice_contend = 原有拼接 + 换行 +「以下是解决方案:」+ 换行 + 当前选项文本
+              const base = (typeof simplify.buildBaseContend === 'function')
+                ? (simplify.buildBaseContend() || '')
+                : '';
+              const adviceContend = base
+                ? `${base}\n以下是解决方案:\n${currentText}`
+                : `以下是解决方案:\n${currentText}`;
+              const restore = aBtn.textContent;
+              aBtn.textContent = '…';
+              // 弹窗模式(如「过程」):点击即先打开右侧弹窗显示加载态(交互类似看不懂)
+              let popBody = null;
+              if (action.popup) {
+                popBody = window.openResultPopover(aBtn, action.popupTitle || action.label);
+              }
+              try {
+                const newText = await window.fetchOptionTransform({
+                  component: action.component,
+                  adviceContend: adviceContend,
+                  adviceCommand: action.adviceCommand
+                });
+                if (action.popup) {
+                  // 弹窗模式:把返回文本渲染进弹窗(markdown),不替换选项文本、不写缓存
+                  if (popBody) {
+                    if (newText) window.renderMarkdown(popBody, newText);
+                    else popBody.innerHTML = '<span class="text-gray-400">(无内容)</span>';
+                    window.repositionResultPopover();
+                  }
+                } else if (newText) {
+                  // 替换模式:用 data.result 替换选项显示(主按钮文本 + 复制源同步更新)
+                  currentText = newText;
+                  item.display = newText;
+                  // 选项内容已被修改 -> 清除"已用"持久标记,主按钮恢复可点
+                  item.used = false;
+                  btn.textContent = newText;
+                  btn.disabled = false;
+                  delete btn.dataset.used;
+                  // 同步写回结果缓存,刷新后保留变换结果(及恢复后的可点状态)
+                  if (cacheKey) window.saveSectionOptions(cacheKey, items);
+                }
+              } catch (err) {
+                // 弹窗模式下把错误显示在弹窗里;替换模式由 fetchOptionTransform 记录命令行失败
+                if (action.popup && popBody) {
+                  popBody.innerHTML = '<span class="text-red-500">加载失败,请重试</span>';
+                  window.repositionResultPopover();
+                }
+              } finally {
+                aBtn.textContent = restore;
+                // 成功/失败都恢复:本项所有动作按钮一起恢复可点,
+                // 下次点击会基于已更新的 currentText 继续变换
+                actionBtns.forEach(b => { b.disabled = false; });
+              }
+            });
+            actions.appendChild(aBtn);
+            // 悬浮提示(放按钮右侧):配置了 tooltip 文案才绑定
+            if (action.tooltip) window.attachHoverTooltip(aBtn, action.tooltip);
+          });
+
+          row.appendChild(actions);
+        } else {
+          // 其它区(功能设计灵感):保持原有图标复制按钮
+          const copyBtn = window.createCopyButton(currentText);
+          row.appendChild(copyBtn);
+        }
+
+        containerEl.appendChild(row);
+      });
+    };
+
+    /**
+     * 拉取并渲染推荐列表(通用版)。
+     *
+     * 接口约定:POST /recommend_advice
+     *   body: {
+     *     task_name,           // 任务标识
+     *     newest_prd,          // 当前产品功能需求的 Markdown 原始文本
+     *     advice_contend,      // 该区块输入框的内容,可为空字符串
+     *     advice_command       // "功能修改建议" 或 "技术修改建议"
+     *   }
+     *   返回:{ code:0, data: 'json字符串' },data 需要二次 parse
+     *   兼容两种 result 形态:单对象 { feature, modify_query } 或数组。
+     *
+     * @param {Object}      opts
+     * @param {HTMLElement} opts.containerEl    按钮容器
+     * @param {string}      opts.displayPrefix  状态行显示名前缀("推荐" / "检查")
+     * @param {string}      opts.adviceContend  该区块输入框内容(可为空字符串)
+     * @param {string}      opts.adviceCommand  "功能修改建议" 或 "技术修改建议"
+     * @param {string}     [opts.commandName]   命令行显示的命令名(如"功能设计灵感"
+     *                                          /"问题技术分析"),不传则回退 displayPrefix
+     */
+    window.fetchAndRenderRecommend = async function ({ containerEl, displayPrefix, adviceContend, adviceCommand, commandName, component = 'recommend_btn', cacheKey, simplify }) {
+      const queryMd = document.getElementById('query-markdown');
+      containerEl.innerHTML = '<div class="text-sm text-gray-400">加载中…</div>';
+      // 推荐/检查类拉取期间也要禁用所有交互控件,避免和其他请求并发
+      window.setControlsDisabled(true);
+
+      // ---- 命令行:发起前置为"运行中" ----
+      // 命令名优先用调用方明确指定的 commandName,回退到 displayPrefix。
+      const lastCommand = window.lastCommand;
+      const startedAt = performance.now();
+      lastCommand.name = commandName || displayPrefix;
+      lastCommand.time = window.formatTime();
+      lastCommand.duration = '';
+      lastCommand.status = 'pending';
+      lastCommand.msg = '运行中…';
+      window.updateLastCommandInfo();
+
+      try {
+        // newest_prd 取当前产品功能需求的 Markdown 原始文本(由 renderMarkdown 存到 dataset)。
+        // 退化:首屏数据还没回来或 fun 接口失败时 dataset 没值,兜底用 textContent。
+        const newestPrd = queryMd.dataset.rawMarkdown ?? (queryMd.textContent || '').trim();
+        const res = await fetch(`${window.API_BASE}/recommend_advice`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            // voicefrom:区分触发的区域/按钮(pcweb.producer.{component})
+            voicefrom: `pcweb.producer.${component}`,
+            task_name: window.taskName,
+            newest_prd: newestPrd,
+            advice_contend: adviceContend || '',
+            advice_command: adviceCommand
+          })
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const resp = await res.json();
+        if (resp.code !== 0) throw new Error(resp.message || `业务错误 code=${resp.code}`);
+
+        // 新结构:resp.data = { result, model_info }。
+        // 列表数据在 resp.data.result(原来直接取 resp.data);
+        // model_info 用于命令行价格。兼容旧结构(resp.data 直接是列表 / JSON 字符串)。
+        let rawResult;
+        if (resp.data && typeof resp.data === 'object' && resp.data.result !== undefined) {
+          rawResult = resp.data.result;
+        } else {
+          rawResult = resp.data;
+        }
+        let result;
+        try {
+          result = typeof rawResult === 'string' ? JSON.parse(rawResult) : rawResult;
+        } catch (e) {
+          throw new Error('result JSON 解析失败');
+        }
+
+        const list = Array.isArray(result) ? result : (result ? [result] : []);
+        window.renderRecommendList(containerEl, list, displayPrefix, { simplify, cacheKey });
+        // 缓存本次结果选项,供刷新后回填(仅成功拉取时写,失败/异常不覆盖旧缓存)
+        if (cacheKey) window.saveSectionOptions(cacheKey, list);
+        // 用 resp.data.model_info.total_price 更新命令行价格
+        window.applyCommandPrice(resp);
+        lastCommand.status = 'success';
+        lastCommand.msg = '执行成功';
+      } catch (err) {
+        console.error('拉取列表失败:', err);
+        containerEl.innerHTML = '<div class="text-sm text-red-500">加载失败,请重试</div>';
+        lastCommand.status = 'error';
+        lastCommand.msg = '执行失败';
+      } finally {
+        // 无论成功失败都要恢复,否则用户被卡住
+        window.setControlsDisabled(false);
+        // 命令行收尾:写入时长、刷新显示、持久化
+        lastCommand.duration = window.formatDuration(performance.now() - startedAt);
+        window.updateLastCommandInfo();
+        window.saveLastCommand();
+      }
+    };
+
+
+    /**
+     * 从 recommend_advice 的 data.result 中提取纯文本(给「简化」替换选项用)。
+     * data.result 可能是:字符串 / JSON 字符串 / { feature, modify_query } 对象。
+     */
+    window.extractAdviceText = function (raw) {
+      if (raw == null) return '';
+      if (typeof raw === 'string') {
+        const s = raw.trim();
+        try {
+          const p = JSON.parse(s);
+          if (typeof p === 'string') return p;
+          if (p && typeof p === 'object') return p.modify_query || p.feature || s;
+        } catch (e) { /* 非 JSON,按原文 */ }
+        return s;
+      }
+      if (typeof raw === 'object') {
+        return raw.modify_query || raw.feature || JSON.stringify(raw);
+      }
+      return String(raw);
+    };
+
+    /**
+     * 对单个选项做「变换」(简化 / 极端 …):调 /recommend_advice。
+     * 参数与「确定」一致,差异仅在 voicefrom 用该动作按钮对应位置、advice_command 为该动作名,
+     * 以及 advice_contend 由调用方在原有拼接后追加「以下是解决方案:」+ 选项文本。
+     * 成功后返回 data.result 提取的新文本,由调用方替换选项显示。
+     * 与列表拉取一致地更新命令行状态、价格,期间禁用所有控件防并发。
+     * @param {{ component:string, adviceContend:string, adviceCommand:string }} opts
+     * @returns {Promise<string>} 变换后的新文本(失败 reject)
+     */
+    window.fetchOptionTransform = async function ({ component, adviceContend, adviceCommand }) {
+      const queryMd = document.getElementById('query-markdown');
+      window.setControlsDisabled(true);
+      const lastCommand = window.lastCommand;
+      const startedAt = performance.now();
+      lastCommand.name = adviceCommand;
+      lastCommand.time = window.formatTime();
+      lastCommand.duration = '';
+      lastCommand.status = 'pending';
+      lastCommand.msg = '运行中…';
+      window.updateLastCommandInfo();
+      try {
+        const newestPrd = queryMd.dataset.rawMarkdown ?? (queryMd.textContent || '').trim();
+        const res = await fetch(`${window.API_BASE}/recommend_advice`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            voicefrom: `pcweb.producer.${component}`,
+            task_name: window.taskName,
+            newest_prd: newestPrd,
+            advice_contend: adviceContend || '',
+            advice_command: adviceCommand
+          })
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const resp = await res.json();
+        if (resp.code !== 0) throw new Error(resp.message || `业务错误 code=${resp.code}`);
+        // 与列表接口同结构:优先 data.result,兼容旧结构 data 直接是值
+        let rawResult;
+        if (resp.data && typeof resp.data === 'object' && resp.data.result !== undefined) {
+          rawResult = resp.data.result;
+        } else {
+          rawResult = resp.data;
+        }
+        const text = window.extractAdviceText(rawResult);
+        window.applyCommandPrice(resp);
+        lastCommand.status = 'success';
+        lastCommand.msg = '执行成功';
+        return text;
+      } catch (err) {
+        console.error(`${adviceCommand}失败:`, err);
+        lastCommand.status = 'error';
+        lastCommand.msg = '执行失败';
+        throw err;
+      } finally {
+        window.setControlsDisabled(false);
+        lastCommand.duration = window.formatDuration(performance.now() - startedAt);
+        window.updateLastCommandInfo();
+        window.saveLastCommand();
+      }
+    };
+
+
+    // ============================================================
+    //  区块输入框 + 结果选项缓存
+    //   服务于「功能设计灵感」「问题和技术分析」两个区块:
+    //     - 输入框文本:每次输入写入 localStorage,刷新后回填
+    //     - 结果选项列表:成功拉取后缓存,刷新后回填(避免上次拉到的
+    //       推荐/检查选项丢失,用户不必重新点「确定」)
+    //   存储 key 用 STORAGE_PREFIX + 区块名(与 createInputHistory 同名:
+    //   'recommend' / 'check'),与既有命名风格一致。
+    // ============================================================
+
+    // 两类缓存各自的 localStorage key 生成器(均按区块名 + taskName,不同 task 各记一份)
+    window.SECTION_INPUT_KEY   = (name) => `${window.STORAGE_PREFIX}lastInput:${name}:${window.taskName}`;
+    window.SECTION_OPTIONS_KEY = (name) => `${window.STORAGE_PREFIX}lastOptions:${name}:${window.taskName}`;
+
+    /**
+     * 绑定输入框文本缓存:启动时回填上次内容,之后每次 input 写回 localStorage。
+     * @param {HTMLTextAreaElement|HTMLInputElement} inputEl
+     * @param {string} name  区块标识('recommend' / 'check')
+     */
+    window.bindInputCache = function (inputEl, name) {
+      if (!inputEl) return;
+      const KEY = window.SECTION_INPUT_KEY(name);
+      // ---- 回填上次输入 ----
+      try {
+        const saved = localStorage.getItem(KEY);
+        if (saved) {
+          inputEl.value = saved;
+          // 通知字数计数器(initCharLimit)等监听同步更新
+          inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+          // 有内容时撑高到 100px,避免被默认 38px 单行高度裁掉
+          // (与本区 focus/blur 的撑高约定保持一致)
+          if (inputEl.value.trim()) inputEl.style.height = '100px';
+        }
+      } catch (e) { /* 忽略 storage 异常 */ }
+      // ---- 持续保存 ----
+      // input 覆盖键入/粘贴/删除/输入法合成,实时落盘
+      inputEl.addEventListener('input', () => {
+        try { localStorage.setItem(KEY, inputEl.value); }
+        catch (e) { /* 忽略配额错误 */ }
+      });
+    };
+
+    /**
+     * 保存某区块当前结果选项列表(仅保留可点击的有效项,含 modify_query)。
+     * @param {string} name
+     * @param {Array<{feature?:string, modify_query:string}>} list
+     */
+    window.saveSectionOptions = function (name, list) {
+      try {
+        const arr = Array.isArray(list)
+          ? list.filter(it => it && it.modify_query)
+          : [];
+        localStorage.setItem(window.SECTION_OPTIONS_KEY(name), JSON.stringify(arr));
+      } catch (e) { /* 忽略 */ }
+    };
+
+    /**
+     * 读取并回填某区块上次的结果选项列表。
+     * 无缓存 / 空缓存时不动容器,保留原有占位提示。
+     * 复用 renderRecommendList,回填的按钮点击行为与新拉取的完全一致。
+     * @param {HTMLElement} containerEl 结果容器(recommend-list / check-list)
+     * @param {string}      name        区块标识('recommend' / 'check')
+     * @param {string}      displayPrefix 点击项发 modify_query 时的显示前缀('推荐'/'检查')
+     * @param {Object}      [simplify]    透传给 renderRecommendList,启用「复制/简化」双按钮
+     */
+    window.restoreSectionOptions = function (containerEl, name, displayPrefix, simplify) {
+      if (!containerEl) return;
+      let list = [];
+      try {
+        const raw = localStorage.getItem(window.SECTION_OPTIONS_KEY(name));
+        if (!raw) return;
+        const arr = JSON.parse(raw);
+        list = Array.isArray(arr) ? arr.filter(it => it && it.modify_query) : [];
+      } catch (e) { return; }
+      if (list.length) {
+        window.renderRecommendList(containerEl, list, displayPrefix, { simplify, cacheKey: name });
+      }
+    };
+
+
+    // ============================================================
+    // 模块 10:左侧区块的收起/展开
+    //   每个区块通过 data-section="xxx" 标识身份,
+    //   折叠状态记录到 localStorage,刷新后恢复。
+    //   这里抽出来通用化,各子区块 ejs 不再单独处理折叠逻辑。
+    // ============================================================
+
+    window.initCollapsibleSections = function () {
+      /**
+       * 读取已折叠区块的集合。失败时返回空 Set,不影响主流程。
+       * 用 Set 是因为后面频繁判断 has/add/delete,比数组好用。
+       */
+      function loadCollapsed() {
+        try {
+          const raw = localStorage.getItem(window.COLLAPSED_SECTIONS_KEY);
+          if (!raw) return new Set();
+          const arr = JSON.parse(raw);
+          return new Set(Array.isArray(arr) ? arr : []);
+        } catch (e) {
+          return new Set();
+        }
+      }
+
+      /**
+       * 把当前已折叠的区块名集合写回 localStorage。
+       */
+      function saveCollapsed(set) {
+        try {
+          localStorage.setItem(window.COLLAPSED_SECTIONS_KEY, JSON.stringify([...set]));
+        } catch (e) {
+          console.warn('保存区块折叠状态失败:', e);
+        }
+      }
+
+      const collapsed = loadCollapsed();
+      const sections = document.querySelectorAll('.section');
+
+      sections.forEach(section => {
+        const id = section.dataset.section;
+
+        // 首次渲染:根据 localStorage 恢复折叠状态
+        if (collapsed.has(id)) section.classList.add('collapsed');
+
+        const header = section.querySelector('.section-header');
+        if (!header) return;
+        header.addEventListener('click', (e) => {
+          // 关键:标题里嵌套了"刷新"等按钮,点这些按钮时不该触发折叠。
+          // closest 检测 e.target 自身或其祖先是否是 button,是就放行不处理。
+          if (e.target.closest('button')) return;
+
+          section.classList.toggle('collapsed');
+          if (section.classList.contains('collapsed')) {
+            collapsed.add(id);
+          } else {
+            collapsed.delete(id);
+          }
+          saveCollapsed(collapsed);
+        });
+      });
+    };
+
+    // ============================================================
+    //  左侧面板状态持久化:滚动位置 + 左右宽度
+    //  - 折叠状态已由 initCollapsibleSections 单独缓存,这里不重复
+    //  - 滚动位置:用户滚到哪儿,刷新回到哪儿
+    //  - 左右宽度:用户拖完分隔线后的宽度,刷新保持
+    //  存储 key 跟着 task_name 走,避免不同任务互相覆盖
+    // ============================================================
+    window.initLeftPaneState = function () {
+      const leftPane = document.getElementById('left-pane');
+      if (!leftPane) return;
+
+      // key 加 taskName 后缀,不同应用各自记一份
+      const taskSuffix = window.taskName ? `:${window.taskName}` : '';
+      const SCROLL_KEY = `leftPaneScroll${taskSuffix}`;
+      const WIDTH_KEY  = `leftPaneWidth${taskSuffix}`;
+
+      // ---- 1) 恢复宽度 ----
+      // 提前于恢复滚动,因为改宽度可能触发重排、影响 scrollTop 生效
+      try {
+        const savedWidth = localStorage.getItem(WIDTH_KEY);
+        // 校验保存值在合理范围:10%-90%。越界值丢弃(防止用户改坏 localStorage)
+        if (savedWidth && /^\d+(\.\d+)?%$/.test(savedWidth)) {
+          const num = parseFloat(savedWidth);
+          if (num >= 10 && num <= 90) {
+            leftPane.style.width = savedWidth;
+          }
+        }
+      } catch (e) { /* 忽略 storage 异常 */ }
+
+      // ---- 2) 恢复滚动位置 ----
+      // 注意时序:initPageData 之后才有真正的内容,这里 initLeftPaneState
+      // 调用点要排在 initPageData 之后(在 producer.ejs 里已保证)。
+      // 即便如此,markdown 渲染、iframe 加载可能再撑高内容,
+      // 所以用 rAF 等一帧再恢复,确保滚动条上限已就绪。
+      try {
+        const savedScroll = localStorage.getItem(SCROLL_KEY);
+        if (savedScroll !== null) {
+          const top = parseInt(savedScroll, 10);
+          if (!Number.isNaN(top) && top >= 0) {
+            requestAnimationFrame(() => {
+              leftPane.scrollTop = top;
+            });
+          }
+        }
+      } catch (e) { /* 忽略 */ }
+
+      // ---- 3) 持续监听:滚动位置 ----
+      // rAF 节流:同一帧多次 scroll 只写一次,频繁滚动也不会刷爆 localStorage
+      let scrollPending = false;
+      leftPane.addEventListener('scroll', () => {
+        if (scrollPending) return;
+        scrollPending = true;
+        requestAnimationFrame(() => {
+          scrollPending = false;
+          try {
+            localStorage.setItem(SCROLL_KEY, String(leftPane.scrollTop));
+          } catch (e) { /* 忽略配额错误 */ }
+        });
+      }, { passive: true });
+
+      // ---- 4) 持续监听:宽度变化 ----
+      // 用 ResizeObserver 而非监听 mouseup/style 变更,原因:
+      // 这里不知道 resizer 内部用什么方式改宽度(style.width / setProperty / class 切换)
+      // ResizeObserver 看的是最终渲染尺寸,对实现细节解耦,最稳。
+      // 保存时换算成百分比,这样不同分辨率下打开比例一致。
+      if (typeof ResizeObserver !== 'undefined') {
+        let widthPending = false;
+        const ro = new ResizeObserver(() => {
+          if (widthPending) return;
+          widthPending = true;
+          requestAnimationFrame(() => {
+            widthPending = false;
+            const parent = leftPane.parentElement;
+            if (!parent || !parent.clientWidth) return;
+            const ratio = (leftPane.clientWidth / parent.clientWidth) * 100;
+            // 去掉极端值,避免误存到 0% / 100%
+            if (ratio < 10 || ratio > 90) return;
+            try {
+              // 保留两位小数足够精确,字符串短
+              localStorage.setItem(WIDTH_KEY, ratio.toFixed(2) + '%');
+            } catch (e) { /* 忽略 */ }
+          });
+        });
+        ro.observe(leftPane);
+      }
+    };
+
+    // ============================================================
+    //  底部栏左右分隔线:拖拽改宽度 + 双击复位 + 持久化
+    //  与 initLeftPaneState 同属"布局持久化",但管的是另一个分隔线:
+    //    initLeftPaneState -> #left-pane(上方左侧面板)
+    //    initBottomBarResizer -> #bottom-left(底部栏左栏)
+    //  实现:
+    //    - mousedown 进入拖拽态,全屏 mousemove 算出左栏新宽度写到 style.width
+    //    - mouseup 退出拖拽态,把比例(百分比,跨分辨率友好)存入 localStorage
+    //    - 双击分隔线恢复默认 45%
+    //    - 拖拽期间给 body 加 select-none + col-resize 光标,避免误选/光标抖动
+    //  存储 key 跟着 task_name 走,不同任务各记一份。
+    // ============================================================
+    window.initBottomBarResizer = function () {
+      const bottomBar     = document.getElementById('bottom-bar');
+      const bottomLeft    = document.getElementById('bottom-left');
+      const bottomResizer = document.getElementById('bottom-resizer');
+      if (!bottomBar || !bottomLeft || !bottomResizer) return;
+
+      const taskSuffix = window.taskName ? `:${window.taskName}` : '';
+      const WIDTH_KEY  = `bottomLeftWidth${taskSuffix}`;
+      const DEFAULT_RATIO = 45; // 默认左栏占 45%
+      const MIN_RATIO = 20;
+      const MAX_RATIO = 80;
+
+      // ---- 恢复保存的宽度 ----
+      try {
+        const saved = localStorage.getItem(WIDTH_KEY);
+        if (saved && /^\d+(\.\d+)?%$/.test(saved)) {
+          const num = parseFloat(saved);
+          if (num >= MIN_RATIO && num <= MAX_RATIO) {
+            bottomLeft.style.width = saved;
+          }
+        }
+      } catch (e) { /* 忽略 storage 异常 */ }
+
+      // ---- 拖拽逻辑 ----
+      let dragging = false;
+
+      function onMouseMove(e) {
+        if (!dragging) return;
+        const rect = bottomBar.getBoundingClientRect();
+        // 减掉分隔线一半宽度,让光标对准分隔线中线
+        const x = e.clientX - rect.left - bottomResizer.offsetWidth / 2;
+        let ratio = (x / rect.width) * 100;
+        // 限幅:防止左栏被拖没或撑爆,给右栏留出按钮空间
+        if (ratio < MIN_RATIO) ratio = MIN_RATIO;
+        if (ratio > MAX_RATIO) ratio = MAX_RATIO;
+        bottomLeft.style.width = ratio.toFixed(2) + '%';
+      }
+
+      function onMouseUp() {
+        if (!dragging) return;
+        dragging = false;
+        document.body.classList.remove('select-none');
+        document.body.style.cursor = '';
+        // 拖拽结束才写 storage,避免拖动过程中高频 IO
+        try {
+          const rect = bottomBar.getBoundingClientRect();
+          const ratio = (bottomLeft.clientWidth / rect.width) * 100;
+          if (ratio >= MIN_RATIO && ratio <= MAX_RATIO) {
+            localStorage.setItem(WIDTH_KEY, ratio.toFixed(2) + '%');
+          }
+        } catch (e) { /* 忽略 */ }
+      }
+
+      bottomResizer.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        dragging = true;
+        // 拖拽期间禁文本选中、强制 col-resize 光标(跨过元素边界也不变回箭头)
+        document.body.classList.add('select-none');
+        document.body.style.cursor = 'col-resize';
+      });
+      document.addEventListener('mousemove', onMouseMove);
+      document.addEventListener('mouseup', onMouseUp);
+
+      // ---- 双击复位 ----
+      bottomResizer.addEventListener('dblclick', () => {
+        bottomLeft.style.width = DEFAULT_RATIO + '%';
+        try {
+          localStorage.removeItem(WIDTH_KEY);
+        } catch (e) { /* 忽略 */ }
+      });
+    };
+
+  })();
+</script>

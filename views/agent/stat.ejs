@@ -1,0 +1,230 @@
+
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+
+<div class="h-full overflow-auto bg-gray-50">
+  <div class="container mx-auto px-4 py-6 max-w-5xl">
+
+    <!-- 顶部标题与操作区 -->
+    <div class="flex flex-wrap items-center justify-between gap-3 mb-6">
+      <div>
+        <h1 class="text-xl font-semibold text-gray-800">模型消费统计</h1>
+        <p class="text-sm text-gray-500 mt-1">
+          每日 <code class="px-1 bg-gray-100 rounded text-gray-700">total_price</code> 趋势 ·
+          uid：<span id="uidLabel" class="font-mono text-gray-700"></span>
+        </p>
+      </div>
+      <button id="refreshBtn"
+        class="px-4 py-2 rounded bg-blue-600 text-white text-sm hover:bg-blue-700 transition-colors">
+        刷新数据
+      </button>
+    </div>
+
+    <!-- 汇总指标卡片 -->
+    <div id="statCards" class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
+      <div class="bg-white rounded-lg shadow-sm border border-gray-100 p-4">
+        <div class="text-xs text-gray-500">累计消费</div>
+        <div id="sumValue" class="text-lg font-semibold text-gray-800 mt-1">—</div>
+      </div>
+      <div class="bg-white rounded-lg shadow-sm border border-gray-100 p-4">
+        <div class="text-xs text-gray-500">统计天数</div>
+        <div id="daysValue" class="text-lg font-semibold text-gray-800 mt-1">—</div>
+      </div>
+      <div class="bg-white rounded-lg shadow-sm border border-gray-100 p-4">
+        <div class="text-xs text-gray-500">日均消费</div>
+        <div id="avgValue" class="text-lg font-semibold text-gray-800 mt-1">—</div>
+      </div>
+      <div class="bg-white rounded-lg shadow-sm border border-gray-100 p-4">
+        <div class="text-xs text-gray-500">单日峰值</div>
+        <div id="maxValue" class="text-lg font-semibold text-gray-800 mt-1">—</div>
+        <div id="maxDate" class="text-xs text-gray-400 mt-0.5"></div>
+      </div>
+    </div>
+
+    <!-- 图表卡片 -->
+    <div class="bg-white rounded-lg shadow-sm border border-gray-100 p-4">
+      <!-- 状态提示（加载中 / 出错 / 空数据） -->
+      <div id="statusBox" class="text-sm text-gray-500 py-10 text-center">数据加载中…</div>
+      <!-- 图表容器：固定高度，避免 canvas 在 flex 布局里被无限拉伸 -->
+      <div id="chartWrap" class="relative hidden" style="height: 420px;">
+        <canvas id="priceChart"></canvas>
+      </div>
+    </div>
+
+  </div>
+</div>
+
+<script>
+(function () {
+  // 接口地址：页面与接口同源（都在 /agent 下），用相对路径可规避跨域 / 混合内容问题
+  var UID = 'hu17889';
+  var API_URL = '/agent/api/get_model_stat?uid=' + encodeURIComponent(UID);
+  // 若需直连完整地址，可改为：
+  // var API_URL = 'http://47.76.123.95:3001/agent/api/get_model_stat?uid=' + encodeURIComponent(UID);
+
+  var chart = null;
+
+  var $ = function (id) { return document.getElementById(id); };
+  $('uidLabel').textContent = UID;
+
+  function setStatus(msg, isError) {
+    var box = $('statusBox');
+    box.classList.remove('hidden');
+    $('chartWrap').classList.add('hidden');
+    box.textContent = msg;
+    box.className = 'text-sm py-10 text-center ' + (isError ? 'text-red-500' : 'text-gray-500');
+  }
+
+  // 从接口返回里取出数组：兼容 [..] / {data:[..]} / {code,data:[..]} / {result:[..]} / {list:[..]}
+  function pickArray(json) {
+    if (Array.isArray(json)) return json;
+    if (json && typeof json === 'object') {
+      var keys = ['data', 'result', 'list', 'rows', 'records', 'items'];
+      for (var i = 0; i < keys.length; i++) {
+        var v = json[keys[i]];
+        if (Array.isArray(v)) return v;
+        // data 也可能再包一层：{data:{list:[..]}}
+        if (v && Array.isArray(v.list)) return v.list;
+        if (v && Array.isArray(v.records)) return v.records;
+      }
+    }
+    return [];
+  }
+
+  function toNumber(x) {
+    if (x === null || x === undefined) return 0;
+    var n = parseFloat(x);
+    return isNaN(n) ? 0 : n;
+  }
+
+  // 把日期统一成 YYYY-MM-DD 形式做为横轴 key
+  function normDate(d) {
+    if (d === null || d === undefined) return '';
+    var s = String(d);
+    // 纯数字时间戳
+    if (/^\d{10,13}$/.test(s)) {
+      var t = s.length === 10 ? Number(s) * 1000 : Number(s);
+      return new Date(t).toISOString().slice(0, 10);
+    }
+    // 含时间部分时只取日期
+    var m = s.match(/^\d{4}-\d{2}-\d{2}/);
+    return m ? m[0] : s;
+  }
+
+  // 按 stat_date 聚合 total_price（同一天多条记录则求和），并按日期升序排列
+  function aggregate(list) {
+    var map = {};
+    list.forEach(function (row) {
+      if (!row || typeof row !== 'object') return;
+      var date = normDate(row.stat_date);
+      if (!date) return;
+      map[date] = (map[date] || 0) + toNumber(row.total_price);
+    });
+    var dates = Object.keys(map).sort(); // YYYY-MM-DD 字符串可直接字典序升序
+    return {
+      labels: dates,
+      values: dates.map(function (d) { return Number(map[d].toFixed(6)); })
+    };
+  }
+
+  function fmt(n) {
+    return Number(n).toLocaleString('zh-CN', { maximumFractionDigits: 4 });
+  }
+
+  function renderStats(labels, values) {
+    var sum = values.reduce(function (a, b) { return a + b; }, 0);
+    var days = labels.length;
+    var avg = days ? sum / days : 0;
+    var maxV = -Infinity, maxIdx = -1;
+    values.forEach(function (v, i) { if (v > maxV) { maxV = v; maxIdx = i; } });
+
+    $('sumValue').textContent = fmt(sum);
+    $('daysValue').textContent = days;
+    $('avgValue').textContent = fmt(avg);
+    $('maxValue').textContent = days ? fmt(maxV) : '—';
+    $('maxDate').textContent = days ? labels[maxIdx] : '';
+  }
+
+  function renderChart(labels, values) {
+    $('statusBox').classList.add('hidden');
+    $('chartWrap').classList.remove('hidden');
+
+    var ctx = $('priceChart').getContext('2d');
+    var gradient = ctx.createLinearGradient(0, 0, 0, 420);
+    gradient.addColorStop(0, 'rgba(37, 99, 235, 0.22)');
+    gradient.addColorStop(1, 'rgba(37, 99, 235, 0.00)');
+
+    if (chart) chart.destroy();
+    chart = new Chart(ctx, {
+      type: 'line',
+      data: {
+        labels: labels,
+        datasets: [{
+          label: 'total_price',
+          data: values,
+          borderColor: '#2563eb',
+          backgroundColor: gradient,
+          borderWidth: 2,
+          fill: true,
+          tension: 0.35,          // 平滑曲线
+          pointRadius: labels.length > 60 ? 0 : 3,
+          pointHoverRadius: 5,
+          pointBackgroundColor: '#2563eb'
+        }]
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        interaction: { mode: 'index', intersect: false },
+        plugins: {
+          legend: { display: false },
+          tooltip: {
+            callbacks: {
+              label: function (item) { return 'total_price: ' + fmt(item.parsed.y); }
+            }
+          }
+        },
+        scales: {
+          x: {
+            title: { display: true, text: 'stat_date' },
+            grid: { display: false },
+            ticks: { maxRotation: 60, autoSkip: true, maxTicksLimit: 12 }
+          },
+          y: {
+            title: { display: true, text: 'total_price' },
+            beginAtZero: true,
+            grid: { color: '#f1f5f9' }
+          }
+        }
+      }
+    });
+  }
+
+  function load() {
+    setStatus('数据加载中…', false);
+    $('refreshBtn').disabled = true;
+
+    fetch(API_URL, { headers: { 'Accept': 'application/json' } })
+      .then(function (res) {
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.json();
+      })
+      .then(function (json) {
+        var list = pickArray(json);
+        if (!list.length) { setStatus('接口未返回可用数据。', true); return; }
+        var agg = aggregate(list);
+        if (!agg.labels.length) { setStatus('数据中未找到 stat_date / total_price 字段。', true); return; }
+        renderStats(agg.labels, agg.values);
+        renderChart(agg.labels, agg.values);
+      })
+      .catch(function (err) {
+        setStatus('加载失败：' + err.message + '（请检查接口是否可访问或是否存在跨域限制）', true);
+      })
+      .finally(function () {
+        $('refreshBtn').disabled = false;
+      });
+  }
+
+  $('refreshBtn').addEventListener('click', load);
+  load();
+})();
+</script>

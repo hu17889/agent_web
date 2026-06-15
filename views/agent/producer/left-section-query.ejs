@@ -1,0 +1,38 @@
+<!-- 产品功能需求:
+     展示当前需求 Markdown,标题旁有"复制原文"按钮。
+     数据由 common.ejs 中的 initPageData 通过 /agent/api/fun 拉取后,
+     用 renderMarkdown 渲染到 #query-markdown,并把原文存到 dataset.rawMarkdown。 -->
+<div class="section flex flex-col" data-section="query" style="flex-shrink: 0;">
+  <h3 class="section-header text-lg font-semibold mb-2 flex items-center gap-2 cursor-pointer select-none">
+    <span class="section-arrow inline-block transition-transform">▼</span>
+    <span>产品功能需求</span>
+    <button id="query-copy-btn"
+            type="button"
+            title="复制 Markdown 原文"
+            aria-label="复制 Markdown 原文"
+            class="copy-btn ml-1 px-2 py-1 rounded border border-indigo-200 text-indigo-500 hover:bg-indigo-100 transition-colors flex items-center justify-center">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"
+           stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+           width="14" height="14">
+        <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+        <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+      </svg>
+    </button>
+  </h3>
+  <div class="section-body">
+    <div id="query-markdown"
+         class="markdown-body bg-white rounded border border-gray-200 p-4"
+         style="min-height: 120px;"></div>
+  </div>
+</div>
+
+<script>
+  // 绑定"产品功能需求"标题里的复制按钮:复制 Markdown 原文。
+  // 优先取 dataset.rawMarkdown(由 renderMarkdown 设置);兜底用 textContent。
+  document.addEventListener('DOMContentLoaded', () => {
+    const btn = document.getElementById('query-copy-btn');
+    if (!btn) return;
+    const queryMd = document.getElementById('query-markdown');
+    window.bindCopyButton(btn, () => queryMd.dataset.rawMarkdown || queryMd.textContent || '');
+  });
+</script>

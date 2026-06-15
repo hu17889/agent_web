@@ -5,14 +5,21 @@ const fs = require('fs');
 const axios = require('axios');
 const OpenAI = require('openai');
 const dayjs = require('dayjs');
+const mongoose = require('mongoose');
+const fsp = require('fs/promises');
 
 
 
-const {RawdataModel,RawdataTestModel,EnvModel,TaskHistoryModel,EverydayTaskModel,TaskUserDataModel} = require('../../models/ai/rawdata');
+
+const {RawdataModel,RawdataTestModel,EnvModel,TaskHistoryModel,EverydayTaskModel,TaskUserDataModel,CommandHistoryModel,TaskUrlQueueModel} = require('../../models/ai/rawdata');
+const TaskRawdata = require('../../models/ai/task_rawdata');
 
 const baiduNetdiskTool = require('./baidu_netdisk_tool');
 const BaiduMapService = require('./baidu_map_service');
 const { diffMarkdownWithStyle } = require('../../tools/markdown');
+const { fileTypeConfig, getFileType, moveFileToTaskDir } = require('../../tools/upload');
+
+const GlobalVars = require('../..//config/global_vars');
 
 
 
@@ -178,20 +185,12 @@ const saveRawData = async (body, baiduMapResult, uploadR=null,response='',userin
 
 exports.today = async (req, res, next) => {
     try {
-      // 调用后端接口获取包含HTML的result
-      /*
-      const response = await axios.get('http://127.0.0.1:8000/today', {});
-      const { code, message, result } = response.data; 
 
-      // 核心修改：返回HTML文本而非JSON
-      // 1. 设置响应头为text/html，确保客户端识别为HTML
-      res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      // 2. 直接发送HTML内容（result）
-      */
       const yesterday = dayjs().subtract(1, 'day').format('YYYY-MM-DD');
       console.log(yesterday)
       const dataList = await EverydayTaskModel.find({
-        date:yesterday
+        date:yesterday,
+        task_type:"everyday"
       });
 
       const resData = dataList.map(item => ({
@@ -212,30 +211,406 @@ exports.today = async (req, res, next) => {
     }
 };
 
+
+
+
+
+exports.recommendFuncs = async (req, res, next) => {
+  try {
+    const { query } = req.body;
+    console.log(req.body)
+    const url = `${GlobalVars.get('innerBaseUrl')}:${GlobalVars.get('calServerPort')}`;
+    const response = await axios.post(url+'/recommend_funcs', {
+      query: query
+    });
+    const { code, message, result } = response.data; 
+    res.status(200).json({
+      code:0,
+      message:"success",
+      data: result
+    })
+  } catch (error) {
+    // 保持原有错误处理逻辑
+    next(error);
+  }
+};
+
+/**
+ * @desc 日常任务列表查询接口 - 支持动态字段筛选、关联任务查询、版本信息关联
+ * @param {Request} req - 请求对象
+ *   @query {string} [task_name] - 任务名称（精确查询单任务，优先级最高）
+ *   @query {string} [target_type] - 目标类型，值为app_set时查询app_set类型任务，否则查询app类型
+ *   @query {string} [fields] - 需返回的字段列表，逗号分隔，不传/空则返回全部字段；task_name、target_type,state为必返字段
+ *     可选字段：show_name,version_info,process_info,state,thought,error_info,father_task_info,child_task_info,query,tech_doc,html,html_show_info,backend_show_info
+ * @param {Response} res - 响应对象
+ * @param {NextFunction} next - 异常捕获中间件
+ * @return {JSON} 统一响应格式
+ *   code: 0-成功, 非0-失败
+ *   message: 响应描述
+ *   data: Array<Object> 任务列表数据，字段根据fields参数动态返回
+ *     必返字段：
+ *       task_name {string} - 任务唯一标识名称
+ *       target_type {string} - 目标类型，默认app
+ *     可选返回字段：
+ *       show_name {string} - 任务展示中文名
+ *       version_info {string} - 版本信息
+ *       process_info {"raw":string,"is_open":boolen} - 任务流程信息
+ *       state {string} - 任务状态
+ *       thought {string} - 任务思路说明
+ *       error_info {string} - 拼接后的错误提示信息
+ *       father_task_info {Array<Object>} - 父任务关联信息数组
+ *       child_task_info {Array<Object>} - 子任务关联信息数组
+ *       query {any} - 任务查询配置
+ *       tech_doc {string} - 技术文档地址/内容
+ *       html {any} - html相关数据
+ *       html_show_info {any} - 前端展示信息
+ *       backend_show_info {any} - 后端展示信息
+ */
+exports.fun = async (req, res, next) => {
+  try {
+    // ===================== 1. 入参解构 & 基础配置 =====================
+    // 解构请求参数：fields 前端传入的需要返回的字段列表（逗号分隔）
+    const { 
+      task_name, 
+      target_type, 
+      fields,
+      father_task_name,
+      uid
+    } = req.query;
+
+
+
+    
+
+    // 固定配置：强制必返回的字段（不受前端参数控制）
+    const REQUIRED_FIELDS = ['task_name', 'target_type','state'];
+    // 所有支持的返回字段（与接口返回结构完全一致）
+    const ALL_ALLOWED_FIELDS = [
+      'task_name','target_type','show_name','version_info','process_info','state',
+      'thought','error_info','warn_info','father_task_info','child_task_info','query',
+      'tech_doc','html','html_show_info','backend_show_info'
+    ];
+
+    // 【核心映射】前端返回字段 → 对应需要从数据库查询的字段
+    // 作用：根据前端需要的字段，仅查询数据库必要字段，减少IO
+    const FIELD_TO_DB_FIELD = {
+      task_name: 'task_name',
+      target_type: 'target_type',
+      show_name: 'show_chi_name',
+      version_info: 'last_id',        // 版本信息依赖 last_id 关联查询
+      process_info: 'process_info',
+      state: 'state',
+      thought: 'thought',
+      error_info: 'code_info',        // 错误信息依赖 code_info 字段
+      warn_info:'code_info',
+      father_task_info: 'father_task_set', // 父任务依赖 father_task_set
+      child_task_info: 'task_set',    // 子任务依赖 task_set
+      query: 'query',
+      tech_doc: 'tech_doc',
+      html: 'html',
+      html_show_info: 'code_info',
+      backend_show_info: 'code_info',
+    };
+
+    // 【新增】target_type 到 task_type 的映射关系配置
+    const TARGET_TYPE_TO_TASK_TYPE = {
+      app: 'fun',
+      app_set: 'html',
+      // 可扩展其他映射关系
+      // other_target: 'other_task_type'
+    };
+
+    // ===================== 2. 解析前端需要的最终字段 =====================
+    let userSelectedFields = [];
+    if (fields?.trim()) {
+      // 处理前端传入的字段：去空格、过滤无效字段
+      userSelectedFields = fields.split(',')
+        .map(field => field.trim())
+        .filter(field => field && ALL_ALLOWED_FIELDS.includes(field));
+    }
+
+    // 最终返回字段：无传参则返回全部，有传参则 必选字段+用户选中字段（去重）
+    const finalReturnFields = userSelectedFields.length === 0
+      ? ALL_ALLOWED_FIELDS
+      : [...new Set([...REQUIRED_FIELDS, ...userSelectedFields])];
+
+    // ===================== 3. 生成数据库查询字段（性能核心） =====================
+    // 根据最终返回字段，提取需要从MongoDB查询的最小字段集合
+    const dbSelectFields = [
+      ...new Set(finalReturnFields.map(field => FIELD_TO_DB_FIELD[field]).filter(Boolean))
+    ];
+    // 必须添加更新时间（用于排序）
+    dbSelectFields.push('update_time');
+
+    // ===================== 4. 构建业务查询条件（原有逻辑不变） =====================
+    const query = {};
+    if (task_name && task_name.trim() !== "") {
+      // 查单个task, 
+      query.task_name = task_name;
+    } 
+
+    if (target_type && target_type.trim() !== "") {
+      // 查单类task,app or app_set
+      delete query.task_name;
+      query.target_type = target_type;
+      // 【核心修改1】解析逗号分隔的target_type为数组
+      const targetTypes = target_type.split(',')
+        .map(type => type.trim())
+        .filter(type => type && Object.keys(TARGET_TYPE_TO_TASK_TYPE).includes(type));
+      
+      if (targetTypes.length > 0) {
+        // 【核心修改2】根据target_type数组映射为task_type数组
+        const taskTypes = targetTypes.map(type => TARGET_TYPE_TO_TASK_TYPE[type]);
+        
+        // 【核心修改3】使用$in操作符实现多task_type匹配
+        query.target_type = { $in: targetTypes };
+        query.task_type = { $in: taskTypes };
+      }
+    } 
+
+    // ===================== 5. 查询主数据：仅查询需要的字段 =====================
+    const dataList = await EverydayTaskModel.find(query)
+      .sort({ update_time: -1 })
+      .select(dbSelectFields.join(' ')) // 只查必要字段，大幅提升查询速度
+      .lean();
+
+    // ===================== 6. 按需查询：关联任务（父/子任务） =====================
+    // 优化：只有前端需要 父/子任务 字段时，才执行关联查询
+    const needTaskRelation = finalReturnFields.includes('father_task_info') || finalReturnFields.includes('child_task_info');
+    const taskMap = new Map();
+    if (needTaskRelation) {
+      const allTaskIds = [];
+      dataList.forEach((item) => {
+        if (Array.isArray(item.father_task_set) && item.father_task_set.length) {
+          allTaskIds.push(...item.father_task_set);
+        }
+        if (Array.isArray(item.task_set) && item.task_set.length) {
+          allTaskIds.push(...item.task_set);
+        }
+      });
+      // 去重+过滤空值
+      const uniqueTaskIds = [...new Set(allTaskIds)].filter(Boolean);
+      if (uniqueTaskIds.length) {
+        const taskList = await EverydayTaskModel.find({ _id: { $in: uniqueTaskIds } })
+          .select("show_chi_name task_name state");
+        taskList.forEach((item) => {
+          taskMap.set(item._id.toString(), {
+            _id: item._id.toString(),
+            task_name: item.task_name,
+            show_chi_name: item.show_chi_name || "",
+            state: item.state || "空闲",
+          });
+        });
+      }
+    }
+
+    // ===================== 7. 按需查询：版本关联数据 =====================
+    // 优化：只有前端需要 version_info 时，才查询版本表
+    const lastDataMap = new Map();
+    if (finalReturnFields.includes('version_info')) {
+      const validLastIds = dataList
+        .map((item) => item.last_id)
+        .filter(id => id && typeof id === "string" && id.trim() !== "");
+      if (validLastIds.length > 0) {
+        const lastDataList = await CommandHistoryModel.find({ _id: { $in: validLastIds } })
+          .select("task_name version_info");
+        lastDataList.forEach((item) => {
+          lastDataMap.set(item._id.toString(), item);
+        });
+      }
+    }
+
+    // ===================== 8. 按需组装返回数据（动态字段过滤） =====================
+    let resData = dataList.map((item) => {
+      // 1. 按需计算：版本信息（仅需要时计算）
+      let version_info = "";
+      if (finalReturnFields.includes('version_info')) {
+        try {
+          const lastData = lastDataMap.get(item.last_id);
+          if (lastData && lastData.task_name === item.task_name) {
+            version_info = lastData.version_info || "";
+          }
+        } catch (err) { version_info = ""; }
+      }
+
+      // 2. 按需计算：错误信息（仅需要时执行函数计算）
+      let error_info = "";
+      if (finalReturnFields.includes('error_info')) {
+        const mainInfo = item?.code_info?.html_ana?.modify_requirement
+          ? `html错误：\n${item?.code_info?.html_ana?.modify_requirement}`
+          : "";
+        const backCodeAnas = item?.code_info?.back_code_anas || {};
+        const backInfoList = [];
+        Object.entries(backCodeAnas).forEach(([apiName, ana]) => {
+          const req = ana?.modify_requirement;
+          if (req) backInfoList.push(`${apiName}接口错误：\n${req}`);
+        });
+        error_info = [mainInfo, ...backInfoList].filter(Boolean).join("\n");
+      }
+      let warn_info = "";
+      if (finalReturnFields.includes('warn_info')) {
+        warn_info = item?.code_info?.html_ana?.useful_advice
+          ? `\n${item?.code_info?.html_ana?.useful_advice}`
+          : "";
+        }
+
+      // 3. 按需组装：父任务信息（仅需要时组装）
+      let father_task_info = [];
+      if (finalReturnFields.includes('father_task_info')) {
+        father_task_info = Array.isArray(item.father_task_set)
+          ? item.father_task_set.map(taskId => taskMap.get(taskId) || { _id: taskId, show_chi_name: "", task_name: "", state: "空闲" })
+          : [];
+      }
+
+      // 4. 按需组装：子任务信息（仅需要时组装）
+      let child_task_info = [];
+      if (finalReturnFields.includes('child_task_info')) {
+        child_task_info = Array.isArray(item.task_set)
+          ? item.task_set.map(taskId => taskMap.get(taskId) || { _id: taskId, show_chi_name: "", task_name: "", state: "空闲" })
+          : [];
+      }
+
+      // 5. 完整数据对象
+      const fullResult = {
+        task_name: item.task_name,
+        target_type: item.target_type ?? "app",
+        show_name: item.show_chi_name ?? "",
+
+        // producer页面左侧栏
+        query: item.query, // 产品功能文档
+        version_info: version_info, // 上一个版本修改
+        error_info: error_info, // 必须修改的错误信息
+        warn_info:warn_info, // 非必须修改问题
+        html_show_info: item?.code_info?.show_info, // 生成结果分析
+        tech_doc: item.tech_doc ?? "", // 技术文档
+
+        process_info: item.process_info,
+        state: item.state ?? "空闲",
+        thought: item.thought,
+        
+        father_task_info: father_task_info,
+        child_task_info: child_task_info,
+        
+        html: item.html,
+        
+        backend_show_info: item?.code_info?.show_info,
+      };
+
+      // 6. 动态过滤：只返回前端指定的字段
+      const filteredResult = {};
+      finalReturnFields.forEach(field => {
+        filteredResult[field] = fullResult[field];
+      });
+      return filteredResult;
+    });
+
+
+
+    // 规则：仅保留 father_task_info 中包含指定task_name的任务
+    const filterFatherName = father_task_name?.trim();
+    if (filterFatherName) {
+      // 过滤逻辑：遍历数据，检查父任务列表中是否有匹配的task_name
+      resData = resData.filter(item => {
+        // 确保father_task_info是数组，且至少有一个父任务匹配
+        return Array.isArray(item.father_task_info) && 
+          item.father_task_info.some(father => father.task_name === filterFatherName);
+      });
+    }
+
+    // ===================== 9. 返回最终结果 =====================
+    res.status(200).json({
+      code: 0,
+      message: "success",
+      data: resData,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.recommendAdvice = async (req, res, next) => {
+  try {
+    const { task_name,newest_prd,advice_contend,advice_command,voicefrom } = req.body;
+    const uid = req.query.uid;
+    console.log("输入post参数",req.body)
+    console.log("输入gett参数",req.query)
+    const url = `${GlobalVars.get('innerBaseUrl')}:${GlobalVars.get('calServerPort')}`;
+    const response = await axios.post(url+'/recommend_advice', {
+      uid:uid,
+      voicefrom:voicefrom,
+      task_name:task_name,
+      newest_prd: newest_prd,
+      advice_contend: advice_contend,
+      advice_command:advice_command
+    });
+    const { code, message, result } = response.data; 
+    const ret = {
+      code:0,
+      message:"success",
+      data: result
+    };
+    //console.log(ret);
+    res.status(200).json(ret);
+  } catch (error) {
+    // 保持原有错误处理逻辑
+    next(error);
+  }
+};
+
+/**
+ * @desc 延迟播报接口处理函数
+ * @param {Object} req - Express请求对象
+ * @param {Object} req.body - 请求体参数
+ * @param {string} req.body.voicefrom - 语音来源标识
+ * @param {string} req.body.target_type - 目标类型
+ * @param {string|number} req.body.target_id - 目标ID
+ * @param {Object} req.body.address - 地址经纬度对象
+ * @param {number} req.body.address.latitude - 纬度
+ * @param {number} req.body.address.longitude - 经度
+ * @param {string} req.body.old_query - 原始查询内容
+ * @param {string} req.body.new_query - 新查询内容
+ * @param {Object} req.app.locals.config - 应用全局配置
+ * @param {Object} res - Express响应对象
+ * @return {void} 直接通过res返回JSON响应
+ * @response {Object} JSON响应
+ * @response {number} code - 响应码(0成功/-1失败/-2服务器异常)
+ * @response {string} message - 响应信息
+ * @response {any} result - 业务返回数据
+
+输入参数示例：
+{ "voicefrom": "pcweb.producer.{组件英文名}", "address": { "latitude": 116.3911, "longitude": 39.9062 }, "target_type": 当前{taskName}对应fun接口返回数据的target_type, "target_id": "{taskName}", "old_query": "文本框内容", "new_query": "模仿" }
+*/
 exports.delaySay = async (req, res) => {
   try {
     // 1. 提取客户端传入的参数
-    const { voicefrom, address,old_query, new_query } = req.body;
+    const { voicefrom, target_type,target_id,address,old_query, new_query } = req.body;
     const config = req.app.locals.config;
-    console.log("输入参数:",req.body)
+    console.log("输入post参数:",req.body)
+    console.log("输入get参数:",req.query)
+    const uid = req.query.uid;
 
     // 初始化百度地图单例（首次调用传入AK，后续直接复用）
-    const baiduMap = BaiduMapService.getInstance(config.get('baidu.map_ak'),config.get('baidu.map_sk'));
-    const weatherResult = await baiduMap.getWeatherByLatLng(address['latitude'], address["longitude"]);
+    //const baiduMap = BaiduMapService.getInstance(config.get('baidu.map_ak'),config.get('baidu.map_sk'));
+    //const weatherResult = await baiduMap.getWeatherByLatLng(address['latitude'], address["longitude"]);
 
-
-    const response = await axios.get('http://127.0.0.1:8000/delay_say', {
-      params: {
-        voicefrom:voicefrom,
-        old_query:old_query,
-        new_query:new_query,
-        weather:JSON.stringify(weatherResult.now)
-      }
+    const url = `${GlobalVars.get('innerBaseUrl')}:${GlobalVars.get('calServerPort')}`;
+    const response = await axios.post(url+'/delay_say', {
+      uid:uid,
+      voicefrom: voicefrom,
+      target_type:target_type,
+      target_id:target_id,
+      old_query: old_query,
+      new_query: new_query,
+      addr: JSON.stringify({
+        latitude: address.latitude,
+        longitude: address.longitude
+      })
     });
-    const { code, message, query, result } = response.data; 
-    console.log(response.data)
-    
+    const { code, message, result } = response.data; 
+    console.log(response.data);
+    const rescode = [0,200].includes(code) ? 0 : -1;
 
+    
 
     // 3. 校验 address 对象
     /*
@@ -256,15 +631,15 @@ exports.delaySay = async (req, res) => {
     */
 
     // 4. 返回成功响应
-    sendResponse(res, 0, '指令执行成功', result, 200, null);
+    sendResponse(res, rescode, '指令执行成功', result, 200, null);
   } catch (error) {
     // 仅捕获服务器内部错误（如数据库连接失败），返回500
     console.error('【/say 接口服务器异常】:', error);
     sendResponse(
       res,
       -2,
-      process.env.NODE_ENV === 'development' ? `服务器内部错误：${error.message}` : '服务器内部错误',
-      process.env.NODE_ENV === 'development' ? error.stack : null,
+      process.env.NODE_ENV === 'test' ? `服务器内部错误：${error.message}` : '服务器内部错误',
+      process.env.NODE_ENV === 'test' ? error.stack : null,
       500,
       null
     );
@@ -297,7 +672,8 @@ exports.say = async (req, res) => {
     let userinfo="";
     let imgs=[];
     if(inputtype==0) {
-      const response = await axios.get('http://127.0.0.1:8000/say', {
+      const url = `${GlobalVars.get('innerBaseUrl')}:${GlobalVars.get('calServerPort')}`;
+      const response = await axios.get(url+'/say', {
         params: {
           voicefrom:voicefrom,
           query: text,
@@ -348,11 +724,143 @@ exports.say = async (req, res) => {
     sendResponse(
       res,
       -2,
-      process.env.NODE_ENV === 'development' ? `服务器内部错误：${error.message}` : '服务器内部错误',
-      process.env.NODE_ENV === 'development' ? error.stack : null,
+      process.env.NODE_ENV === 'test' ? `服务器内部错误：${error.message}` : '服务器内部错误',
+      process.env.NODE_ENV === 'test' ? error.stack : null,
       500,
       null
     );
+  }
+};
+
+
+// task_url_queue 查询接口（参照你提供的接口风格编写）
+// 按新Schema + 你的排序/分页需求重写的查询接口
+exports.getTaskFileUrls = async (req, res, next) => {
+  try {
+    const { task_name } = req.query;
+
+    // ===================== 1. whole 队列：查所有记录 → update_ts 倒序 → 前10条 =====================
+    const wholeQueue = await TaskUrlQueueModel.find()
+      .sort({ update_ts: -1 })  // 时间戳倒序（最新在前）
+      .limit(10)                // 取前10条
+      .lean();
+
+    // ===================== 2. task 队列：按 task_name 过滤 → 同样排序前10条 =====================
+    let taskQueue = [];
+    if (task_name?.trim()) {
+      taskQueue = await TaskUrlQueueModel.find({
+        task_name: task_name.trim()
+      })
+        .sort({ update_ts: -1 })
+        .limit(10)
+        .lean();
+    }
+
+    // ===================== 3. 格式化返回结构（保持前端兼容） =====================
+    const formatList = (list) => {
+      if (!Array.isArray(list)) return [];
+      return list.map(item => ({
+        url: item.url,
+        filename: item.filename,
+        file_type: item.file_type,
+        file_size: item.file_size,
+        expire_time: item.expire_time,
+        update_ts: item.update_ts,
+        create_ts: item.create_ts
+      }));
+    };
+
+    const data = {
+      whole_list: formatList(wholeQueue),  // 所有数据最新10条
+      task_list: formatList(taskQueue)    // 当前task_name最新10条
+    };
+
+    // 返回
+    res.status(200).json({
+      code: 0,
+      message: "success",
+      data: data
+    });
+
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * 单文件上传控制器，文件在python接口中上传到oss获取其他路径
+ * 路由示例：
+ *   router.post('/upload', uploadFile.single('file'), AgentController.dealUploadFile);
+ *
+ * 流程：multer 已将文件落盘 -> 取 req.file.path 传给后端 /upload 接口
+ *      -> 返回 url -> 清除临时文件
+ */
+exports.dealUploadFile = async (req, res, next) => {
+  const { save_type,task_name,voicefrom } = req.body || {};
+  const uid = req.query.uid;
+  const saveType = (save_type || 'local').trim(); // oss
+  let tempFilePath = null;
+
+  try {
+    console.log(req.file);
+
+    // 1. 检查是否有文件上传
+    if (!req.file) {
+      return res.status(400).json({
+        code: 400,
+        message: '请选择要上传的文件'
+      });
+    }
+
+    // 2. 直接复用 multer 已落盘的临时文件路径
+    tempFilePath = req.file.path;
+    console.log('临时文件路径:', tempFilePath);
+
+    // 3. 将临时文件路径传给后端 upload 接口
+    const url = `${GlobalVars.get('innerBaseUrl')}:${GlobalVars.get('calServerPort')}`;
+    const response = await axios.post(url + '/upload', {
+      uid:uid,
+      voicefrom:voicefrom,
+      save_type: saveType,
+      file_path: tempFilePath,
+      task_name: task_name
+    });
+
+    const { code, message, result } = response.data;
+    console.log('upload 接口返回:', response.data);
+
+    const rescode = [0, 200].includes(code) ? 0 : -1;
+
+    // 4. 提取 upload 返回的 url
+    const fileUrl = result && (result.url || result);
+
+    if (rescode !== 0) {
+      return sendResponse(res, rescode, message || '文件上传失败', null, 200, null);
+    }
+
+    // 5. 返回成功响应
+    sendResponse(res, rescode, '文件上传成功', { url: fileUrl }, 200, null);
+  } catch (error) {
+    // 仅捕获服务器内部错误，返回 500
+    console.error('【/upload 接口服务器异常】:', error);
+    sendResponse(
+      res,
+      -2,
+      process.env.NODE_ENV === 'test' ? `服务器内部错误：${error.message}` : '服务器内部错误',
+      process.env.NODE_ENV === 'test' ? error.stack : null,
+      500,
+      null
+    );
+  } finally {
+    // 6. 无论成功或失败，清除临时文件
+    if (tempFilePath) {
+      try {
+        await fsp.unlink(tempFilePath);
+        console.log('临时文件已清除:', tempFilePath);
+      } catch (cleanupErr) {
+        console.warn('临时文件清除失败（可忽略）:', cleanupErr.message);
+      }
+    }
   }
 };
 
@@ -500,7 +1008,7 @@ exports.uploadImage = async (req, res, next) => {
           "/ai_video/img/",
           reqData.dfilename
         );
-        console.log(uploadR)
+        //console.log(uploadR)
         // 初始化百度地图单例（首次调用传入AK，后续直接复用）
         const baiduMap = BaiduMapService.getInstance(config.get('baidu.map_ak'),config.get('baidu.map_sk'));
         const baiduMapResult = await baiduMap.reverseGeocode(body.address['latitude'], body.address["longitude"]);
@@ -531,7 +1039,6 @@ exports.uploadImage = async (req, res, next) => {
     // 执行异步函数（无 await，不阻塞响应）
     dealimg(reqData);
 
-
     // 上传成功返回数据
     res.status(200).json({
       code: 200,
@@ -551,7 +1058,170 @@ exports.uploadImage = async (req, res, next) => {
 };
 
 
+exports.dealDataRealtime = async (req, res, next) => {
+  try {
+    // 1. 适配无文件场景（不再强制校验文件存在）
+    const files = req.files; // single是req.file，array是req.files
+    console.log(files, req.body);
+
+    const { task_name, api_name, data_process_requirements,user_trigger, ...restFields } = req.body || {};
+    const taskName = (task_name || '').trim();
+    const restFieldsJson = JSON.stringify(restFields, (key, value) => {
+      // 排除undefined值，避免JSON.stringify转为null
+      return value === undefined ? null : value;
+    });
+
+    if(api_name=="save_user_interaction_data") {
+      const taskApi = new TaskRawdata(task_name);
+      await taskApi.saveOne({
+        'task_name':task_name,
+        'api_name':api_name,
+        'user_data':restFields
+      });
+      res.status(200).json({
+        code: 200,
+        message: `success`,
+        data: {}
+      });
+      return;
+
+    }
+
+    // 有文件时才执行文件移动和校验逻辑
+    const image_file_paths = {};
+    const video_file_paths = {};
+    const audio_file_paths = {};
+    const doc_file_paths = {};
+    if (files && files.length > 0) {
+      moveFileToTaskDir(req);
+
+      // 2. 批量处理文件（校验大小+构造返回数据）
+      for (const file of files) {
+        // 2.1 校验文件类型（避免fileType为null）
+        const fileType = getFileType(file.mimetype);
+        if (!fileType || !fileTypeConfig[fileType]) {
+          // 删除非法文件
+          fs.unlinkSync(file.path);
+          return res.status(400).json({
+            code: 400,
+            message: `不支持的文件类型：${file.mimetype}`,
+            data: null
+          });
+        }
+
+        // 2.2 校验文件大小
+        const sizeLimit = fileTypeConfig[fileType].sizeLimit;
+        if (file.size > sizeLimit) {
+          fs.unlinkSync(file.path);
+          return res.status(400).json({
+            code: 400,
+            message: `${fileType}类型文件大小限制为${sizeLimit / 1024 / 1024}MB`,
+            data: null
+          });
+        }
+
+        const parsed = path.parse(file.originalname);
+        if (fileType === "image") {
+          image_file_paths[parsed.name] = file.urlpath;
+        } else if (fileType === "video") {
+          video_file_paths[parsed.name] = file.urlpath;
+        } else if (fileType === "audio") {
+          audio_file_paths[parsed.name] = file.urlpath;
+        } else if (fileType === "document") {
+          doc_file_paths[parsed.name] = file.urlpath;
+        }
+      }
+    }
+
+    // 3. 调用后端接口（无论有无文件都执行）
+    const url = `${GlobalVars.get('innerBaseUrl')}:${GlobalVars.get('calServerPort')}`;
+    const response = await axios.post(url+'/deal_data_realtime', {
+      task_name: taskName,
+      api_name: api_name,
+      user_trigger: user_trigger,
+      data_process_requirements: data_process_requirements,
+      image_file_paths: JSON.stringify(image_file_paths),
+      video_file_paths: JSON.stringify(video_file_paths),
+      audio_file_paths: JSON.stringify(audio_file_paths),
+      doc_file_paths: JSON.stringify(doc_file_paths),
+      datas: restFieldsJson
+    });
+    const { code, message, result } = response.data;
+
+    // 4. 返回结果（统一返回逻辑）
+    res.status(200).json({
+      code: 200,
+      message: `success`,
+      data: result
+    });
+  } catch (error) {
+    // 优化：打印完整错误栈，方便排查
+    console.error('文件/表单上传异常：', error.stack);
+    // 尝试清理已上传的文件（避免垃圾文件）
+    if (req.files) {
+      req.files.forEach(file => {
+        try {
+          fs.unlinkSync(file.path); // 恢复文件清理逻辑（原代码注释掉了，建议开启）
+        } catch (e) {
+          console.error('清理文件失败：', e.message);
+        }
+      });
+    }
+    res.status(500).json({
+      code: 500,
+      message: '上传失败：' + error.message,
+      data: null
+    });
+  }
+};
+
+exports.webErrorInfo = async (req, res, next) => {
+  try {
+    const { task_name, error_info } = req.body;
+    console.log("post data of webErrorInfo:",req.body)
+
+    // 1. 【取出数据】从数据库查询出来
+    const data = await EverydayTaskModel.findOne({ task_name });
+
+    if (!data) {
+      return res.status(404).json({ code: -1, message: "未找到对应任务" });
+    }
+
+    // 2. 【关键】如果 code_info 子文档不存在，手动初始化（适配你的Schema）
+    if (!data.code_info) {
+      // 初始化子文档，符合Mongoose规范，不报错
+      data.code_info = {};
+    }
+
+    // 3. 【内存中拼接】不存在赋值，存在拼接换行
+    if (!data.code_info.web_error_info_from_app) {
+      data.code_info.web_error_info_from_app = error_info;
+    } else {
+      data.code_info.web_error_info_from_app += "\n" + error_info;
+    }
+
+    // 4. 【必须加】标记嵌套字段已修改（解决save不生效/报错）
+    data.markModified('code_info.web_error_info_from_app');
+
+    // 5. 【写回数据库】保存
+    await data.save();
+
+    // 返回成功
+    res.status(200).json({
+      code: 0,
+      message: "错误信息拼接并保存成功",
+      data: data
+    });
+
+  } catch (err) {
+    console.error("错误详情：", err);
+    next(err);
+  }
+};
+
+
 // 注意：需确保项目已安装并配置 body-parser 中间件（Express框架）
+// 页面提交数据接口
 exports.saveInputtype4 = async (req, res, next) => {
   try {
     // 关键修改：从 req.body 获取POST请求的JSON参数（替代原来的 req.query）
@@ -688,6 +1358,7 @@ exports.saveHWPushToken = async (req, res, next) => {
 exports.baiduAuthorizeRedirect = async (req, res, next) => {
     try {
       const code = req.query.code;
+      console.log(req.query)
       //await baiduNetdiskTool.checkAndRefreshToken();
       await baiduNetdiskTool.getAccessTokenByCode(code);
       res.send('success');

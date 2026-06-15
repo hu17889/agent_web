@@ -1,0 +1,305 @@
+<!-- 右侧带标尺的 iframe 区域
+     结构:
+       ┌──────────────────────┐
+       │  ↖ corner │ 水平标尺   │
+       ├──────────┼───────────┤
+       │ 垂直标尺  │  iframe   │
+       └──────────┴───────────┘
+     用 CSS grid 把这 4 个区域固定排版。
+
+     核心改动:
+       - 水平标尺套了一层 #ruler-h-wrap(overflow:hidden),作为"窗口"
+       - iframe 套了一层 #iframe-scroll(overflow-x:auto),作为横向滚动容器
+       - iframe 本身设置 min-width(内嵌页面最小可视宽度)
+       - 当右侧可用空间 < iframe min-width 时:
+           iframe 保持最小宽度不被压缩,#iframe-scroll 出现横向滚动条
+           #ruler-h-wrap 通过 JS 同步 scrollLeft,刻度始终与内容对齐 -->
+<div id="iframe-wrap" style="flex: 1 1 0; min-width: 0; height: 100%;
+     display: grid; grid-template-columns: 24px minmax(0, 1fr); grid-template-rows: 20px 1fr;
+     background: #f9fafb;">
+  <!-- 左上角空白(两条标尺交叉点) -->
+  <div style="background: #f3f4f6; border-right: 1px solid #d1d5db; border-bottom: 1px solid #d1d5db;"></div>
+
+  <!-- 顶部水平标尺容器:只负责裁剪可视区域,SVG 真实宽度可大于此容器宽度
+       min-width:0 必须加,否则 grid 子项默认 min-width:auto 会被内部 SVG 撑开 -->
+  <div id="ruler-h-wrap"
+       style="overflow: hidden; border-bottom: 1px solid #d1d5db;
+              background: #f9fafb; min-width: 0;">
+    <svg id="ruler-h" style="display: block;"></svg>
+  </div>
+
+  <!-- 左侧垂直标尺 -->
+  <svg id="ruler-v" style="display: block; border-right: 1px solid #d1d5db; background: #f9fafb;"></svg>
+
+  <!-- iframe 横向滚动容器:窄于 iframe min-width 时出现滚动条 -->
+  <div id="iframe-scroll"
+       style="overflow-x: auto; overflow-y: hidden;
+              height: 100%; min-width: 0; background: #f9fafb;">
+    <!-- 实际 iframe
+         width:100% 让大屏时自适应容器宽度
+         min-width: 1024px 是内嵌页面期望的最小可视宽度,按需调整 -->
+    <iframe id="content-iframe" class="border-none"
+            style="display: block; height: 100%; border: 0;
+                   width: 100%; min-width: 1024px;"></iframe>
+  </div>
+</div>
+
+<script>
+  // ============================================================
+  // 右侧 iframe 外的像素标尺
+  //   在 iframe 顶部/左侧绘制像素刻度,方便用户量取尺寸。
+  //   刻度策略:每 10px 一个小刻度,每 50px 中刻度,每 100px 大刻度并标数字。
+  //
+  //   横向滚动支持:
+  //     当右侧可用宽度 < iframe 的 min-width 时,#iframe-scroll 出现横向滚动条,
+  //     iframe 自身保持最小宽度。此时水平标尺也必须画到 iframe 的真实宽度,
+  //     并通过监听 #iframe-scroll 的 scroll 事件同步 #ruler-h-wrap.scrollLeft,
+  //     让刻度始终与 iframe 内的内容对齐。
+  // ============================================================
+
+  // initRulers 由主入口 DOMContentLoaded 调用,挂到 window 上
+  window.initRulers = function () {
+    const SVG_NS = 'http://www.w3.org/2000/svg';
+    const rulerH       = document.getElementById('ruler-h');
+    const rulerHWrap   = document.getElementById('ruler-h-wrap');
+    const rulerV       = document.getElementById('ruler-v');
+    const iframeEl     = document.getElementById('content-iframe');
+    const iframeScroll = document.getElementById('iframe-scroll');
+    const RULER_H_HEIGHT = 20; // 与 grid-template-rows 的 20px 对齐
+    const RULER_V_WIDTH  = 24; // 与 grid-template-columns 的 24px 对齐
+
+    /**
+     * 通用:构造 SVG 元素并设置属性。
+     * 原生 createElement 不支持 SVG 命名空间,必须用 createElementNS。
+     */
+    function svgEl(name, attrs) {
+      const el = document.createElementNS(SVG_NS, name);
+      for (const k in attrs) el.setAttribute(k, attrs[k]);
+      return el;
+    }
+
+    /**
+     * 重绘两个标尺。每次重绘前先清空,避免刻度叠加。
+     * iframe 尺寸随窗口和分隔线拖动会变化,所以这个函数会被频繁调用。
+     *
+     * 水平标尺:
+     *   - 宽度按 iframe 的 offsetWidth(布局宽度,包含 min-width 生效后的真实值)
+     *   - 显式设置 style.width = w + 'px',否则 SVG 会按 viewBox 缩放到容器宽度
+     *   - 若 iframe 比 wrapper 宽,wrapper 的 overflow:hidden 会裁剪,
+     *     再通过同步滚动让用户能看到完整刻度
+     * 垂直标尺:
+     *   - 高度按滚动容器高度即可,垂直方向不存在"超出最小高度"的需求
+     */
+    function draw() {
+      // ----- 水平标尺:宽度跟随 iframe 的真实布局宽度 -----
+      const w = Math.max(0, Math.round(iframeEl.offsetWidth));
+
+      rulerH.setAttribute('width', w);
+      rulerH.setAttribute('height', RULER_H_HEIGHT);
+      rulerH.setAttribute('viewBox', `0 0 ${w} ${RULER_H_HEIGHT}`);
+      // 显式给 px,否则 SVG 默认按 viewBox 缩放回容器宽度,刻度密度会失真
+      rulerH.style.width = w + 'px';
+      rulerH.style.height = RULER_H_HEIGHT + 'px';
+      rulerH.innerHTML = ''; // 清空旧刻度
+
+      for (let x = 0; x <= w; x += 10) {
+        let tickLen;
+        // 三档刻度长度:10px 小、50px 中、100px 大
+        if (x % 100 === 0) tickLen = 10;
+        else if (x % 50 === 0) tickLen = 6;
+        else tickLen = 3;
+
+        rulerH.appendChild(svgEl('line', {
+          x1: x + 0.5, x2: x + 0.5,  // +0.5 让 1px 线条不模糊
+          y1: RULER_H_HEIGHT - tickLen, y2: RULER_H_HEIGHT,
+          stroke: '#6b7280', 'stroke-width': 1
+        }));
+
+        // 每 100px 标个数字
+        if (x % 100 === 0 && x > 0) {
+          const text = svgEl('text', {
+            x: x + 2, y: 9,
+            'font-size': 9, fill: '#374151',
+            'font-family': 'monospace'
+          });
+          text.textContent = x;
+          rulerH.appendChild(text);
+        }
+      }
+
+      // ----- 垂直标尺:高度跟随 iframe 可视高度 -----
+      // 用 offsetHeight 而不是 getBoundingClientRect().height,
+      // 与水平方向保持一致,都是"布局尺寸"
+      const h = Math.max(0, Math.round(iframeEl.offsetHeight));
+
+      rulerV.setAttribute('width', RULER_V_WIDTH);
+      rulerV.setAttribute('height', h);
+      rulerV.setAttribute('viewBox', `0 0 ${RULER_V_WIDTH} ${h}`);
+      rulerV.innerHTML = '';
+
+      for (let y = 0; y <= h; y += 10) {
+        let tickLen;
+        if (y % 100 === 0) tickLen = 10;
+        else if (y % 50 === 0) tickLen = 6;
+        else tickLen = 3;
+
+        rulerV.appendChild(svgEl('line', {
+          x1: RULER_V_WIDTH - tickLen, x2: RULER_V_WIDTH,
+          y1: y + 0.5, y2: y + 0.5,
+          stroke: '#6b7280', 'stroke-width': 1
+        }));
+
+        if (y % 100 === 0 && y > 0) {
+          // 竖排数字:用 transform 旋转 -90° 让数字立起来
+          const text = svgEl('text', {
+            x: 8, y: y - 2,
+            'font-size': 9, fill: '#374151',
+            'font-family': 'monospace',
+            transform: `rotate(-90 8 ${y - 2})`
+          });
+          text.textContent = y;
+          rulerV.appendChild(text);
+        }
+      }
+
+      // 重绘后立刻同步一次 scrollLeft,避免分隔线快速拖动时
+      // iframe 容器先滚动、标尺还停在旧位置的瞬间错位
+      rulerHWrap.scrollLeft = iframeScroll.scrollLeft;
+    }
+
+    // ----- iframe 横向滚动与水平标尺联动 -----
+    // 当 #iframe-scroll 滚动时,把同样的 scrollLeft 应用到 #ruler-h-wrap,
+    // 实现刻度永远对齐 iframe 内容。
+    // passive:true 表示不会 preventDefault,让浏览器走快速滚动路径,更跟手。
+    iframeScroll.addEventListener('scroll', () => {
+      rulerHWrap.scrollLeft = iframeScroll.scrollLeft;
+    }, { passive: true });
+
+    // ResizeObserver 监听以下尺寸变化都要触发重绘:
+    //   - #iframe-scroll:外层容器尺寸(分隔线拖动、窗口缩放都会变)
+    //   - iframe 自身:理论上不变(width:100% + min-width),但加上保险
+    // 用同一个 observer 实例观察多个目标,回调里不区分来源,因为重绘是幂等的。
+    const ro = new ResizeObserver(draw);
+    ro.observe(iframeScroll);
+    ro.observe(iframeEl);
+
+    // 首次绘制
+    draw();
+
+    // 当 srcdoc 注入的内容加载完成后,iframe 的渲染尺寸可能还会再变一次
+    // (比如内嵌页面里通过 JS 改了 body 高度),所以在 onload 里再画一次保险。
+    iframeEl.addEventListener('load', draw);
+
+    // 暴露给外部,万一需要手动触发(拖动结束时调一下保险)
+    return { redraw: draw };
+  };
+
+
+  // ============================================================
+  // 可拖动分隔线(带位置持久化)
+  //   分隔线 DOM 在主入口里,但行为绑定的目标(#left-pane 和分隔线父容器)
+  //   都和右侧 iframe 强相关,所以把 initResizer 也放在这里。
+  // ============================================================
+
+  window.initResizer = function () {
+    const resizer   = document.getElementById('resizer');
+    const leftPane  = document.getElementById('left-pane');
+    if (!resizer || !leftPane) return;
+    const container = resizer.parentElement; // 上半部分 flex 容器
+    const MIN_LEFT  = 200; // 左侧最小宽度(px),防止拖到看不见
+    const MIN_RIGHT = 200; // 右侧最小宽度(px)
+
+    let dragging = false; // 是否正在拖动
+
+    /**
+     * 把当前左侧宽度按"占容器比例"的形式写入 localStorage。
+     * 在 mouseup 时调用一次即可,不需要每次 mousemove 都写(频繁写存储会卡顿)。
+     * 用比例(0~1)而不是绝对像素来存,这样换显示器/缩放窗口后比例依然合理。
+     */
+    function saveRatio() {
+      const rect = container.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const ratio = leftPane.getBoundingClientRect().width / rect.width;
+      try {
+        localStorage.setItem(window.RESIZER_RATIO_KEY, String(ratio));
+      } catch (e) {
+        // 隐私模式或存储已满时可能抛错,忽略即可
+        console.warn('保存分隔线位置失败:', e);
+      }
+    }
+
+    /**
+     * 从 localStorage 读取上次保存的比例并恢复。
+     * 没有记录、读取失败、或值非法时回退到默认 50%。
+     */
+    function restoreRatio() {
+      let ratio = null;
+      try {
+        const raw = localStorage.getItem(window.RESIZER_RATIO_KEY);
+        if (raw !== null) ratio = parseFloat(raw);
+      } catch (e) {
+        console.warn('读取分隔线位置失败:', e);
+      }
+      // 校验:必须是有效数字,且严格在 (0, 1) 之间
+      if (!Number.isFinite(ratio) || ratio <= 0 || ratio >= 1) {
+        return; // 保持 HTML 里默认的 width: 50%
+      }
+
+      const rect = container.getBoundingClientRect();
+      let newLeftWidth = rect.width * ratio;
+
+      // 即便存储里有"超界"的旧值,也要钳制到当前窗口允许的范围内
+      const maxLeft = rect.width - MIN_RIGHT - resizer.offsetWidth;
+      if (newLeftWidth < MIN_LEFT) newLeftWidth = MIN_LEFT;
+      if (newLeftWidth > maxLeft) newLeftWidth = maxLeft;
+
+      leftPane.style.width = newLeftWidth + 'px';
+    }
+
+    // 鼠标按下:进入拖动状态,加视觉反馈类。
+    // preventDefault 防止拖动时选中文字。
+    resizer.addEventListener('mousedown', (e) => {
+      dragging = true;
+      resizer.classList.add('dragging');
+      document.body.classList.add('resizing');
+      e.preventDefault();
+    });
+
+    // 鼠标移动:监听在 document 上而不是 resizer 上。
+    // 因为鼠标可能移动得比 mousemove 触发频率快,
+    // 临时离开 resizer 也要继续接收事件。
+    document.addEventListener('mousemove', (e) => {
+      if (!dragging) return;
+
+      const rect = container.getBoundingClientRect();
+      let newLeftWidth = e.clientX - rect.left;
+      const maxLeft = rect.width - MIN_RIGHT - resizer.offsetWidth;
+      if (newLeftWidth < MIN_LEFT) newLeftWidth = MIN_LEFT;
+      if (newLeftWidth > maxLeft) newLeftWidth = maxLeft;
+
+      leftPane.style.width = newLeftWidth + 'px';
+    });
+
+    // 鼠标松开:结束拖动,移除视觉反馈类,并保存位置。
+    // 只在拖动结束时写一次 localStorage,避免高频写入。
+    document.addEventListener('mouseup', () => {
+      if (!dragging) return;
+      dragging = false;
+      resizer.classList.remove('dragging');
+      document.body.classList.remove('resizing');
+      saveRatio();
+    });
+
+    // 双击分隔线:恢复 50/50 默认布局,并清除已保存的位置。
+    // 相当于"重置"功能。
+    resizer.addEventListener('dblclick', () => {
+      leftPane.style.width = '50%';
+      try {
+        localStorage.removeItem(window.RESIZER_RATIO_KEY);
+      } catch (e) { /* ignore */ }
+    });
+
+    // 启动时尝试恢复上次保存的位置
+    restoreRatio();
+  };
+</script>

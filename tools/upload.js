@@ -3,6 +3,39 @@ const fs = require('fs');
 const path = require('path');
 const moment = require('moment');
 
+
+// ===================== 通用工具函数（新增） =====================
+/**
+ * 安全创建目录（带错误捕获）
+ * @param {string} dir - 要创建的目录路径
+ * @returns {boolean} - 创建成功/失败
+ */
+const safeMkdir = (dir) => {
+  try {
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+      console.log(`目录创建成功：${dir}`);
+    }
+    return true;
+  } catch (error) {
+    console.error(`目录创建失败：${dir}，错误：${error.message}`);
+    return false;
+  }
+};
+
+/**
+ * 从req中安全获取表单字段（兼容multer解析顺序问题）
+ * @param {Request} req - Express请求对象
+ * @param {string} fieldName - 字段名
+ * @returns {string} - 字段值（去空）
+ */
+const getFormField = (req, fieldName) => {
+  // 兼容multer解析顺序：先看req.body，再看req.params/req.query（兜底）
+  const value = (req.body?.[fieldName] || req.params?.[fieldName] || req.query?.[fieldName] || '').trim();
+  console.log(`获取字段 [${fieldName}]：${value || '空'}`);
+  return value;
+};
+
 // ===================== 音频上传配置 =====================
 // 音频上传配置
 const audioStorage = multer.diskStorage({
@@ -89,3 +122,122 @@ exports.uploadImage = multer({
   limits: { fileSize: 10 * 1024 * 1024 }, // 5MB图片限制（可按需调整）
   fileFilter: imageFilter
 });
+
+
+
+// ===================== 通用文件配置 =====================
+const fileTypeConfig = {
+  image: {
+    mimeTypes: ['image/jpeg', 'image/png', 'image/gif', 'image/webp'],
+    dir: 'images',
+    sizeLimit: 10 * 1024 * 1024
+  },
+  audio: {
+    mimeTypes: ['audio/mpeg', 'audio/wav', 'audio/ogg', 'audio/mp3', 'audio/aac'],
+    dir: 'audio',
+    sizeLimit: 50 * 1024 * 1024
+  },
+  video: {
+    mimeTypes: ['video/mp4', 'video/mpeg', 'video/avi', 'video/mov', 'video/wmv'],
+    dir: 'video',
+    sizeLimit: 200 * 1024 * 1024
+  },
+  document: {
+    mimeTypes: ['application/pdf', 'application/msword', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 
+                'application/vnd.ms-excel', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                'text/plain', 'application/json'],
+    dir: 'docs',
+    sizeLimit: 20 * 1024 * 1024
+  }
+};
+
+const getFileType = (mimeType) => {
+  for (const type in fileTypeConfig) {
+    if (fileTypeConfig[type].mimeTypes.includes(mimeType)) {
+      return type;
+    }
+  }
+  return null;
+};
+
+const universalStorage = multer.diskStorage({
+  destination: (req, file, cb) => {
+    // 关键修改：校验task_name是否存在
+    /*
+    const taskName = getFormField(req, 'task_name');
+    console.log(taskName)
+    if (!taskName) {
+      return cb(new Error('任务名称（task_name）不能为空'), null);
+    }
+    */
+
+    const fileType = getFileType(file.mimetype);
+    if (!fileType) {
+      return cb(new Error('不支持的文件类型'), null);
+    }
+
+    // 拼接路径时确保参数合法
+    const dir = path.join(__dirname, `../public/task/temp/`, fileTypeConfig[fileType].dir);
+    if (!safeMkdir(dir)) {
+      return cb(new Error(`无法创建通用文件存储目录：${dir}`), null);
+    }
+    console.log(dir);
+    cb(null, dir);
+  },
+  filename: (req, file, cb) => {
+    console.log(file.originalname);
+    cb(null, file.originalname);
+  }
+});
+
+const universalFileFilter = (req, file, cb) => {
+  //console.log("universalFileFilter");
+  const fileType = getFileType(file.mimetype);
+  if (!fileType) {
+    return cb(new Error('仅支持图片、音频、视频、文档类型文件'), false);
+  }
+  cb(null, true);
+};
+
+const maxSize = Math.max(...Object.values(fileTypeConfig).map(item => item.sizeLimit));
+
+exports.uploadFile = multer({
+  storage: universalStorage,
+  limits: { fileSize: maxSize },
+  fileFilter: universalFileFilter
+});
+
+// 导出工具函数，方便Controller中处理文件
+exports.moveFileToTaskDir = (req) => {
+  // 从 req.body 中获取 task_name（此时已解析完成）
+  const taskName = (req.body.task_name || '').trim();
+  if (!taskName) {
+    throw new Error('任务名称（task_name）不能为空');
+  }
+  // 遍历文件，迁移到目标目录
+  req.files.forEach(file => {
+    const fileType = getFileType(file.mimetype);
+    const url=`/task/${taskName}/${fileTypeConfig[fileType].dir}`;
+    const targetDir = path.join(__dirname, `../public${url}`);
+
+    if (!fs.existsSync(targetDir)) {
+      fs.mkdirSync(targetDir, { recursive: true });
+    }
+    // 源路径 → 目标路径
+    const sourcePath = file.path;
+    const targetPath = path.join(targetDir, file.originalname);
+    const urlPath = path.join(url, file.originalname);
+    //console.log(sourcePath,targetPath,urlPath)
+    // 移动文件（覆盖已存在的同名文件）
+    if (!fs.existsSync(sourcePath)) {
+      throw new Error(`${sourcePath}文件不存在`);
+    }
+    fs.renameSync(sourcePath, targetPath);
+    // 更新 file.path 为目标路径
+    file.path = targetPath;
+    file.urlpath=urlPath;
+  });
+};
+
+exports.fileTypeConfig = fileTypeConfig;
+exports.getFileType = getFileType;

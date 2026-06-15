@@ -45,7 +45,11 @@ class Config {
         map_ak: process.env.baidu_map_ak || '',
         map_sk: process.env.baidu_map_sk || '',
       },
+      baidu_netdist_app_key:process.env.baidu_netdist_app_key,
+      baidu_netdist_app_secret:process.env.baidu_netdist_app_secret,
+      mysql_psw:process.env.mysql_psw || '',
     };
+
 
     // 3. 合并基础配置 + 自定义配置（自定义配置优先级更高）
     this.#configStore = { ...baseConfig, ...customConfig };

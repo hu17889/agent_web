@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <!-- 移动端适配 -->
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <!-- 动态页面标题 -->
+  <title><%= title || '生产平台' %></title>
+
+  <!-- ============ 全局第三方依赖（所有页面共用，只引入一次） ============ -->
+  <!-- Tailwind CSS 样式框架 -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- GitHub Markdown 渲染样式 -->
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/github-markdown-css@5.5.1/github-markdown.min.css">
+  <!-- Markdown 转 HTML 工具 -->
+  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+
+  <style>
+    /* ============ 全局公共样式 ============ */
+    /* 修复Tailwind重置的Markdown列表样式 */
+    .markdown-body ul { list-style: disc !important; }
+    .markdown-body ol { list-style: decimal !important; }
+    .markdown-body li { list-style-position: outside !important; margin-left: 1.5rem !important; }
+    /* 压缩Markdown标题字号 */
+    .markdown-body h1 { font-size: 1.4em !important; padding-bottom: 0.3em !important; }
+    .markdown-body h2 { font-size: 1.2em !important; padding-bottom: 0.3em !important; }
+    .markdown-body h3 { font-size: 1.05em !important; }
+    .markdown-body h4,.markdown-body h5,.markdown-body h6 { font-size: 1em !important; }
+
+    /* 可拖动分隔线基础样式 */
+    #resizer { width: 6px; cursor: col-resize; background-color: #e5e7eb; flex-shrink: 0; position: relative; transition: background-color 0.15s ease; }
+    #resizer:hover,#resizer.dragging { background-color: #3b82f6; }
+    #resizer::before { content: ''; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 2px; height: 40px; background-color: #9ca3af; border-radius: 1px; }
+    #resizer:hover::before,#resizer.dragging::before { background-color: white; }
+    
+    /* 拖动时全局样式：禁止选中文字、屏蔽iframe鼠标事件 */
+    body.resizing { cursor: col-resize !important; user-select: none; }
+    body.resizing iframe { pointer-events: none; }
+
+    /* 折叠面板样式 */
+    .section.collapsed .section-body { display: none; }
+    .section.collapsed .section-arrow { transform: rotate(-90deg); }
+    .section.collapsed .section-header { margin-bottom: 0; }
+    .section-header button { cursor: pointer; }
+
+    /* 控件禁用样式 */
+    button[disabled] { background-color: #9ca3af !important; cursor: not-allowed !important; }
+    input[disabled] { background-color: #f3f4f6 !important; color: #9ca3af !important; cursor: not-allowed !important; }
+
+    /* 全局背景色改为白色 */
+    body {
+      background-color: #ffffff !important;
+    }
+  </style>
+</head>
+<!-- 页面布局：弹性盒 全屏高度 -->
+<body class="m-0 p-0 box-border flex flex-col h-screen bg-white">
+  <!-- ============ 顶部横向导航栏 已改为白色 ============ -->
+  <nav class="bg-white text-gray-800 shadow-md">
+    <div class="container mx-auto px-4 py-3 flex gap-6">
+      <!-- 软件包生产页面：当前页面高亮 -->
+      <a href="/agent/package?uid=<%= uid %>" class="<%= page === 'package' ? 'bg-gray-200' : '' %> px-4 py-2 rounded hover:bg-gray-200 transition-colors">
+        软件包生产
+      </a>
+      <!-- 软件生产页面：当前页面高亮 -->
+      <a href="/agent/producer?uid=<%= uid %>" class="<%= page === 'software' ? 'bg-gray-200' : '' %> px-4 py-2 rounded hover:bg-gray-200 transition-colors">
+        软件生产
+      </a>
+      <a href="/agent/stat?uid=<%= uid %>" class="<%= page === 'stat' ? 'bg-gray-200' : '' %> px-4 py-2 rounded hover:bg-gray-200 transition-colors">
+        数据统计
+      </a>
+    </div>
+  </nav>
+
+  <!-- ============ 子页面内容插槽 ============ -->
+  <!-- 所有子页面的HTML都会插入到这里 -->
+  <main class="flex-1 overflow-hidden">
+    <%- body %>
+  </main>
+</body>
+</html>

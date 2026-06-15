@@ -1,0 +1,753 @@
+<!-- 页面容器：占满 main 容器高度，不滚动（滚动交给左右两列内部） -->
+<div class="w-full h-full p-6 bg-gray-50 flex flex-col overflow-hidden">
+  <div class="container mx-auto flex-1 min-h-0">
+
+    <div class="flex flex-col md:flex-row gap-6 h-full min-h-0">
+
+      <!-- ============ 左列：软件列表 ============ -->
+      <div class="md:flex-1 md:basis-1/2 min-w-0 min-h-0 flex flex-col bg-white rounded-lg border border-gray-200 p-4 overflow-hidden">
+        <div class="flex items-center mb-3">
+          <h1 class="text-2xl font-bold text-gray-800">软件列表</h1>
+          <button id="createBtn" class="ml-4 px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700 transition-colors">
+            + 创建软件
+          </button>
+        </div>
+        <input id="appSearchInput" type="text" placeholder="搜索软件名称或描述..." class="mb-2 w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500" />
+        <div class="flex items-center gap-3 mb-3 text-sm">
+          <div id="status" class="flex-shrink-0 text-gray-600 whitespace-nowrap">加载中...</div>
+          <div id="app-cmd-status" class="flex-1 min-w-0 truncate text-gray-500" title=""></div>
+        </div>
+        <div id="app-list" class="flex-1 min-h-0 overflow-y-auto flex flex-col gap-3 pr-1 pb-1"></div>
+      </div>
+
+      <!-- ============ 右列：软件包列表 ============ -->
+      <div class="md:flex-1 md:basis-1/2 min-w-0 min-h-0 flex flex-col bg-white rounded-lg border border-gray-200 p-4 overflow-hidden">
+        <div class="flex items-center mb-3 min-w-0">
+          <h1 class="text-2xl font-bold text-gray-800 flex-shrink-0">软件包列表</h1>
+          <input id="createPkgInput" type="text" placeholder="可选：输入软件包描述" class="ml-4 flex-1 min-w-0 px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-green-500" />
+          <button id="createPkgBtn" class="ml-2 flex-shrink-0 px-4 py-2 bg-green-600 text-white rounded-md hover:bg-green-700 transition-colors whitespace-nowrap">
+            + 创建软件包
+          </button>
+        </div>
+        <input id="pkgSearchInput" type="text" placeholder="搜索软件包名称或描述..." class="mb-2 w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-green-500" />
+        <div class="flex items-center gap-3 mb-3 text-sm">
+          <div id="pkg-status" class="flex-shrink-0 text-gray-600 whitespace-nowrap">加载中...</div>
+          <div id="pkg-cmd-status" class="flex-1 min-w-0 truncate text-gray-500" title=""></div>
+        </div>
+        <div id="pkg-list" class="flex-1 min-h-0 overflow-y-auto flex flex-col gap-3 pr-1 pb-1"></div>
+      </div>
+
+    </div>
+  </div>
+</div>
+
+<script>
+/**
+ * 页面加载完成后执行
+ * 功能：
+ *  1. 软件包列表（上方）：拉取软件包数据，渲染卡片，含创建/复制/删除
+ *  2. 软件列表（下方）：拉取软件数据，渲染卡片，含创建/复制/删除
+ *     - 每个软件卡片底部展示所属软件包标签 + 加号按钮
+ */
+document.addEventListener('DOMContentLoaded', async () => {
+  // 后端接口基础地址
+  const API_BASE = '/agent/api';
+
+  // 从后端模板变量注入 uid（EJS），所有后端接口都自动带上
+  const currentUid = <%- JSON.stringify(uid || '') %>;
+
+  // 给接口 URL 自动附加 uid 参数
+  const withUid = (url) => {
+    if (!currentUid) return url;
+    const sep = url.includes('?') ? '&' : '?';
+    return `${url}${sep}uid=${encodeURIComponent(currentUid)}`;
+  };
+
+  // ===== 通用工具函数 =====
+
+  // HTML转义
+  const escapeHtml = (str) => {
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  };
+
+  // 命令操作结果状态展示
+  // side: 'app' | 'pkg' —— 决定状态行渲染在哪一列
+  // text: 提示文本
+  // state: 'pending' | 'success' | 'error' | 'idle'
+  //   pending = 橙色，success = 绿色，error = 红色，idle = 灰色（清空时用）
+  const setCmdStatus = (side, text, state = 'idle') => {
+    const el = document.getElementById(side === 'app' ? 'app-cmd-status' : 'pkg-cmd-status');
+    if (!el) return;
+    // 清除旧颜色
+    el.classList.remove('text-orange-500', 'text-green-600', 'text-red-600', 'text-gray-500');
+    const colorMap = {
+      pending: 'text-orange-500',
+      success: 'text-green-600',
+      error: 'text-red-600',
+      idle: 'text-gray-500'
+    };
+    el.classList.add(colorMap[state] || colorMap.idle);
+    el.textContent = text || '';
+    el.title = text || '';
+  };
+
+  // 卡片状态标签构造
+  // 输入 state 文本（如 "空闲" / "修改中" / "稳定版本"），返回对应颜色的小标签 HTML
+  // 未匹配的状态会显示为默认灰色，使原文兜底
+  const buildStateTagHtml = (state) => {
+    if (!state) return '';
+    const stateMap = {
+      '空闲': 'bg-green-100 text-green-700 border-green-200',
+      '修改中': 'bg-yellow-100 text-yellow-700 border-yellow-200',
+      '稳定版本': 'bg-gray-100 text-gray-600 border-gray-200'
+    };
+    const cls = stateMap[state] || 'bg-gray-100 text-gray-600 border-gray-200';
+    return `<span class="inline-flex flex-shrink-0 items-center px-1.5 py-0.5 text-xs rounded border whitespace-nowrap ${cls}">${escapeHtml(state)}</span>`;
+  };
+
+  // 调用 delay_say 接口（软件相关操作：创建/复制/删除/添加到软件包）
+  // componentName：触发动作的组件英文名，用于拼接 voicefrom & 推断所属列
+  // taskName：软件的 task_name，作为 target_id
+  // actionText：状态提示文案（“xxx中/成功/失败”）
+  // queryText：实际下发的 new_query 文案；不传则沿用 actionText
+  const operateTask = async (componentName, taskName, actionText, queryText) => {
+    // 推断状态行所属列：含 "_pkg" 的归右列，否则左列
+    const side = componentName.includes('_pkg') && !componentName.includes('add_to_pkg') ? 'pkg' : 'app';
+    const newQuery = queryText !== undefined ? queryText : actionText;
+    setCmdStatus(side, `${actionText}中...`, 'pending');
+    try {
+      const res = await fetch(withUid(`${API_BASE}/delay_say`), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          target_type: 'app',
+          target_id: taskName,
+          voicefrom: `pcweb.package.${componentName}`,
+          address: { latitude: 116.3911, longitude: 39.9062 },
+          old_query: '',
+          new_query: newQuery
+        })
+      });
+      const data = await res.json();
+      if (data.code === 0) {
+        setCmdStatus(side, `${actionText}成功`, 'success');
+        setTimeout(() => location.reload(), 600);
+      } else {
+        setCmdStatus(side, `${actionText}失败：接口返回异常`, 'error');
+      }
+    } catch (err) {
+      console.error(`${actionText}接口调用失败：`, err);
+      setCmdStatus(side, `${actionText}失败，请重试`, 'error');
+    }
+  };
+
+  // 创建软件包专用接口调用
+  const createAppSet = async (descText) => {
+    setCmdStatus('pkg', '创建软件包中...', 'pending');
+    try {
+      const res = await fetch(withUid(`${API_BASE}/delay_say`), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          target_type: 'app_set',
+          voicefrom: 'pcweb.package.create_app_set',
+          address: { latitude: 116.3911, longitude: 39.9062 },
+          old_query: '',
+          new_query: `创建一个空白的软件包页面：${descText}`
+        })
+      });
+      const data = await res.json();
+      if (data.code === 0) {
+        setCmdStatus('pkg', '创建软件包成功', 'success');
+        setTimeout(() => location.reload(), 600);
+      } else {
+        setCmdStatus('pkg', '创建软件包失败：接口返回异常', 'error');
+      }
+    } catch (err) {
+      console.error('创建软件包接口调用失败：', err);
+      setCmdStatus('pkg', '创建软件包失败，请重试', 'error');
+    }
+  };
+
+  // 一键完整上线专用接口调用
+  // taskName: 软件包 task_name（作为 target_id）
+  // targetType: 卡片对应 fun 接口返回数据里的 target_type
+  // showName: 软件包展示名（用于状态文本）
+  const publishAll = async (taskName, targetType, showName) => {
+    const displayName = showName || taskName;
+    setCmdStatus('pkg', `「${displayName}」一键完整上线中...`, 'pending');
+    try {
+      const res = await fetch(withUid(`${API_BASE}/delay_say`), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          voicefrom: 'pcweb.package.publish_all',
+          address: { latitude: 116.3911, longitude: 39.9062 },
+          target_type: targetType,
+          target_id: taskName,
+          old_query: '',
+          new_query: '全部上线'
+        })
+      });
+      const data = await res.json();
+      if (data.code === 0) {
+        setCmdStatus('pkg', `「${displayName}」一键完整上线成功`, 'success');
+        setTimeout(() => location.reload(), 600);
+      } else {
+        setCmdStatus('pkg', `「${displayName}」一键完整上线失败：接口返回异常`, 'error');
+      }
+    } catch (err) {
+      console.error('一键完整上线接口调用失败：', err);
+      setCmdStatus('pkg', `「${displayName}」一键完整上线失败，请重试`, 'error');
+    }
+  };
+
+  // 软件包成员操作（加入/离开）专用接口调用
+  // action: 'join' | 'leave'
+  // taskName: 软件 task_name；pkgTaskName: 软件包(task_set) 的 task_name（作为 old_query）；pkgShowName: 软件包展示名（用于状态文本）
+  // 返回布尔值，表示是否成功（不强制刷新页面，由调用方就地更新 UI）
+  const pkgMembership = async (action, taskName, pkgTaskName, pkgShowName) => {
+    const displayName = pkgShowName || pkgTaskName;
+    const isJoin = action === 'join';
+    const actionLabel = isJoin ? '加入软件包' : '离开软件包';
+    setCmdStatus('app', `${actionLabel}「${displayName}」中...`, 'pending');
+    try {
+      const reqBody = {
+        target_type: 'app',
+        target_id: taskName,
+        voicefrom: isJoin ? 'pcweb.package.add_to_pkg' : 'pcweb.package.delete_from_pkg',
+        address: { latitude: 116.3911, longitude: 39.9062 },
+        old_query: pkgTaskName,
+        new_query: isJoin ? '加入软件包' : '离开软件包'
+      };
+      const res = await fetch(withUid(`${API_BASE}/delay_say`), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(reqBody)
+      });
+      const data = await res.json();
+      if (data.code === 0) {
+        setCmdStatus('app', `${actionLabel}「${displayName}」成功`, 'success');
+        return true;
+      }
+      setCmdStatus('app', `${actionLabel}「${displayName}」失败：接口返回异常`, 'error');
+      return false;
+    } catch (err) {
+      console.error(`${actionLabel}接口调用失败：`, err);
+      setCmdStatus('app', `${actionLabel}「${displayName}」失败，请重试`, 'error');
+      return false;
+    }
+  };
+
+  // 加入软件包（兼容旧调用）
+  const joinPackage = (taskName, pkgTaskName, pkgShowName) =>
+    pkgMembership('join', taskName, pkgTaskName, pkgShowName);
+
+  // 离开软件包
+  const leavePackage = (taskName, pkgTaskName, pkgShowName) =>
+    pkgMembership('leave', taskName, pkgTaskName, pkgShowName);
+
+  // 全局点击：关闭所有下拉菜单（含加号按钮的搜索下拉）
+  document.addEventListener('click', () => {
+    document.querySelectorAll('.dropdown-content').forEach(el => el.classList.add('hidden'));
+    document.querySelectorAll('.add-pkg-popover').forEach(el => el.remove());
+  });
+
+  // ===== 软件包列表 =====
+  const pkgStatusEl = document.getElementById('pkg-status');
+  const pkgListEl = document.getElementById('pkg-list');
+  const createPkgBtn = document.getElementById('createPkgBtn');
+  const createPkgInput = document.getElementById('createPkgInput');
+
+  // 创建软件包按钮：调用专用 create_app_set 接口
+  createPkgBtn.onclick = () => {
+    const descText = createPkgInput.value.trim();
+    createAppSet(descText);
+  };
+
+  // 渲染单个软件包卡片
+  const renderPackageCard = (item) => {
+    const pkgName = item.task_name || item.package_name || item.name || '';
+    const showName = item.show_name || pkgName || '未命名软件包';
+    const desc = item.query || item.description || '无描述';
+
+    const card = document.createElement('div');
+    card.className = 'bg-white p-3 rounded-lg shadow-sm hover:shadow-md transition-shadow border border-gray-200 relative min-w-0';
+
+    // 包含的软件列表：从 child_task_info 取，是对象数组
+    // 每项形如 { _id, show_chi_name, task_name, state }，按 state 着色
+    const childApps = Array.isArray(item.child_task_info) ? item.child_task_info : [];
+    // 子软件小卡片的状态色映射（与卡片标题旁状态标签保持一致的色系）
+    const childStateColorMap = {
+      '空闲': 'bg-green-50 text-green-700 border-green-200',
+      '修改中': 'bg-yellow-50 text-yellow-700 border-yellow-200',
+      '稳定版本': 'bg-gray-100 text-gray-600 border-gray-200'
+    };
+    const childDefaultColor = 'bg-gray-100 text-gray-600 border-gray-200';
+    const childAppsHtml = childApps.map(app => {
+      const appShowName = app.show_chi_name || app.show_name || app.task_name || '未命名软件';
+      const colorCls = childStateColorMap[app.state] || childDefaultColor;
+      const tipText = app.state ? `${appShowName}（${app.state}）` : appShowName;
+      return `<span class="inline-flex items-center px-2 py-0.5 text-xs rounded border whitespace-nowrap ${colorCls}" title="${escapeHtml(tipText)}">${escapeHtml(appShowName)}</span>`;
+    }).join('');
+
+    card.innerHTML = `
+      <div class="flex justify-between items-center gap-2">
+        <button class="filter-btn flex-shrink-0 px-2 py-1 text-xs bg-white border border-gray-300 rounded text-gray-700 hover:bg-blue-50 hover:text-blue-600 hover:border-blue-400 transition-colors whitespace-nowrap" title="按该软件包筛选软件列表">筛选</button>
+        <div class="card-main flex-1 min-w-0 cursor-pointer">
+          <div class="flex items-baseline gap-2 min-w-0">
+            <h3 class="text-base font-semibold text-green-700 truncate" title="${escapeHtml(showName)}">${escapeHtml(showName)}</h3>
+            ${buildStateTagHtml(item.state)}
+            <span class="text-xs text-gray-400 truncate flex-shrink" title="${escapeHtml(pkgName)}">${escapeHtml(pkgName)}</span>
+          </div>
+          <p class="text-gray-600 text-xs mt-1 truncate" title="${escapeHtml(desc)}">${escapeHtml(desc)}</p>
+        </div>
+        <div class="dropdown relative flex-shrink-0">
+          <button class="dropbtn px-2 py-1 border rounded hover:bg-gray-100">⋮</button>
+          <div class="dropdown-content hidden absolute right-0 mt-1 w-32 bg-white border rounded shadow-md z-10">
+            <div class="publish-item px-3 py-2 hover:bg-gray-100 cursor-pointer text-sm whitespace-nowrap">一键完整上线</div>
+            <div class="copy-item px-3 py-2 hover:bg-gray-100 cursor-pointer text-sm">复制</div>
+            <div class="delete-item px-3 py-2 hover:bg-gray-100 cursor-pointer text-sm text-red-600">删除</div>
+          </div>
+        </div>
+      </div>
+      <div class="child-app-list flex flex-wrap items-center gap-1.5 mt-2 pt-2 border-t border-gray-100">
+        ${childAppsHtml || '<span class="text-xs text-gray-400">暂无包含的软件</span>'}
+      </div>
+    `;
+
+    // 卡片主体点击：新标签页打开软件包详情
+    card.querySelector('.card-main').onclick = () => {
+      const url = withUid(`/agent/producer?task_name=${encodeURIComponent(pkgName)}&show_name=${encodeURIComponent(showName)}`);
+      window.open(url, '_blank');
+    };
+
+    // 下拉菜单
+    const dropbtn = card.querySelector('.dropbtn');
+    const dropdownContent = card.querySelector('.dropdown-content');
+    dropbtn.onclick = (e) => {
+      e.stopPropagation();
+      // 先关闭其他下拉
+      document.querySelectorAll('.dropdown-content').forEach(el => {
+        if (el !== dropdownContent) el.classList.add('hidden');
+      });
+      dropdownContent.classList.toggle('hidden');
+    };
+
+    // 筛选按钮：触发软件列表按该软件包过滤刷新
+    card.querySelector('.filter-btn').onclick = (e) => {
+      e.stopPropagation();
+      loadAppList(pkgName);
+    };
+
+    card.querySelector('.publish-item').onclick = (e) => {
+      e.stopPropagation();
+      if (confirm('确定对该软件包执行一键完整上线吗？')) {
+        publishAll(pkgName, item.target_type, showName);
+      }
+      dropdownContent.classList.add('hidden');
+    };
+
+    card.querySelector('.copy-item').onclick = (e) => {
+      e.stopPropagation();
+      if (confirm('确定复制该软件包吗？')) {
+        operateTask('copy_pkg', pkgName, '复制软件包');
+      }
+      dropdownContent.classList.add('hidden');
+    };
+
+    card.querySelector('.delete-item').onclick = (e) => {
+      e.stopPropagation();
+      if (confirm('确定删除该软件包吗？此操作不可恢复！')) {
+        operateTask('delete_pkg', pkgName, '删除软件包', '删除');
+      }
+      dropdownContent.classList.add('hidden');
+    };
+
+    return card;
+  };
+
+  // 缓存软件包列表（供软件卡片加号按钮的下拉框复用 + 搜索过滤）
+  let allPackages = [];
+  const pkgSearchInput = document.getElementById('pkgSearchInput');
+
+  // 根据搜索关键字过滤并渲染软件包列表
+  const renderPkgList = () => {
+    const kw = (pkgSearchInput.value || '').trim().toLowerCase();
+    const filtered = !kw
+      ? allPackages
+      : allPackages.filter(p => {
+          const name = (p.show_name || p.task_name || '').toLowerCase();
+          const tname = (p.task_name || '').toLowerCase();
+          const desc = (p.query || p.description || '').toLowerCase();
+          return name.includes(kw) || tname.includes(kw) || desc.includes(kw);
+        });
+
+    pkgListEl.innerHTML = '';
+    if (!filtered.length) {
+      pkgStatusEl.textContent = kw ? '无匹配软件包' : '暂无软件包数据';
+      return;
+    }
+    pkgStatusEl.textContent = kw
+      ? `匹配 ${filtered.length} / ${allPackages.length} 个软件包`
+      : `共 ${allPackages.length} 个软件包`;
+    filtered.forEach(item => pkgListEl.appendChild(renderPackageCard(item)));
+  };
+
+  pkgSearchInput.addEventListener('input', renderPkgList);
+
+  // 拉取软件包列表
+  // 使用 /fun 接口，传入 target_type=app_set & task_type=html
+  (async () => {
+    try {
+      const res = await fetch(withUid(`${API_BASE}/fun?target_type=app_set&task_type=html`));
+      const data = await res.json();
+
+      if (data.code !== 0 || !data.data?.length) {
+        pkgStatusEl.textContent = '暂无软件包数据';
+        return;
+      }
+
+      allPackages = data.data;
+      renderPkgList();
+    } catch (err) {
+      pkgStatusEl.textContent = '软件包加载失败，请刷新重试';
+      pkgStatusEl.classList.add('text-red-500');
+      console.error('获取软件包列表失败：', err);
+    }
+  })();
+
+  // ===== 软件列表 =====
+  const statusEl = document.getElementById('status');
+  const listEl = document.getElementById('app-list');
+  const createBtn = document.getElementById('createBtn');
+
+  // 创建软件按钮
+  createBtn.onclick = () => {
+    if (confirm('确定创建新软件吗？')) {
+      operateTask('create_app', 'empty', '创建');
+    }
+  };
+
+  // 缓存软件列表 + 搜索框
+  let allApps = [];
+  const appSearchInput = document.getElementById('appSearchInput');
+
+  // 根据搜索关键字过滤并渲染软件列表
+  const renderAppList = () => {
+    const kw = (appSearchInput.value || '').trim().toLowerCase();
+    const filtered = !kw
+      ? allApps
+      : allApps.filter(a => {
+          const name = (a.show_name || a.task_name || '').toLowerCase();
+          const tname = (a.task_name || '').toLowerCase();
+          const desc = (a.query || '').toLowerCase();
+          return name.includes(kw) || tname.includes(kw) || desc.includes(kw);
+        });
+
+    listEl.innerHTML = '';
+
+    // 当前筛选标识（按软件包过滤）+ 清除入口
+    const fatherTip = currentFatherTaskName
+      ? ` · 筛选：${escapeHtml(currentFatherTaskName)} <a href="#" class="clear-father-filter ml-1 text-blue-500 hover:underline">清除</a>`
+      : '';
+
+    if (!filtered.length) {
+      statusEl.innerHTML = (kw ? '无匹配软件' : (currentFatherTaskName ? '该软件包暂无软件' : '暂无软件数据')) + fatherTip;
+    } else {
+      const baseText = kw
+        ? `匹配 ${filtered.length} / ${allApps.length} 个软件`
+        : `共 ${allApps.length} 个软件`;
+      statusEl.innerHTML = escapeHtml(baseText) + fatherTip;
+    }
+
+    // 绑定清除筛选链接（每次重渲都会重建，需要重新绑定）
+    const clearLink = statusEl.querySelector('.clear-father-filter');
+    if (clearLink) {
+      clearLink.onclick = (e) => {
+        e.preventDefault();
+        loadAppList('');
+      };
+    }
+
+    filtered.forEach(item => listEl.appendChild(renderAppCard(item)));
+  };
+
+  appSearchInput.addEventListener('input', renderAppList);
+
+  // 渲染单个软件卡片
+  const renderAppCard = (item) => {
+      const taskName = item.task_name;
+      const showName = item.show_name || item.task_name || '';
+
+      // 软件所属的软件包列表：从 father_task_info 取，是对象数组
+      // 每项形如 { _id, show_chi_name, task_name }
+      let packages = Array.isArray(item.father_task_info) ? item.father_task_info.slice() : [];
+
+      const card = document.createElement('div');
+      card.className = 'bg-white p-3 rounded-lg shadow-sm hover:shadow-md transition-shadow border border-gray-200 relative min-w-0';
+
+      // 渲染单个软件包标签的 HTML（基于对象）
+      const buildPkgTagHtml = (pkg) => {
+        // 软件包标识：兼容多种可能的字段命名
+        const pkgTaskName = pkg.task_name || pkg.father_task_name || pkg.set_task_name
+          || pkg.task_set_name || pkg.task_eng_name || pkg.name || '';
+        const pkgShowName = pkg.show_chi_name || pkg.show_name || pkgTaskName || '未命名软件包';
+        return `<span class="pkg-tag inline-flex flex-shrink-0 items-center gap-1 pl-2 pr-1 py-0.5 bg-gray-100 text-gray-700 text-xs rounded border border-gray-200 hover:bg-gray-200 whitespace-nowrap" data-pkg="${escapeHtml(pkgTaskName)}" data-pkg-show="${escapeHtml(pkgShowName)}" title="${escapeHtml(pkgShowName)}"><span class="pkg-tag-label cursor-pointer">${escapeHtml(pkgShowName)}</span><button type="button" class="pkg-tag-remove flex items-center justify-center w-3.5 h-3.5 rounded-full text-gray-400 hover:bg-red-100 hover:text-red-600 leading-none" title="移出该软件包">&times;</button></span>`;
+      };
+
+      const packagesHtml = packages.map(buildPkgTagHtml).join('');
+
+      // 标题颜色：target_type=app_set 时绿色（视觉同步软件包），其余蓝色
+      const titleColorCls = item.target_type === 'app_set' ? 'text-green-700' : 'text-blue-600';
+
+      card.innerHTML = `
+        <div class="flex justify-between items-center gap-2">
+          <div class="card-main flex-1 min-w-0 cursor-pointer">
+            <div class="flex items-baseline gap-2 min-w-0">
+              <h3 class="text-base font-semibold ${titleColorCls} truncate" title="${escapeHtml(item.show_name || item.task_name || '未命名应用')}">${escapeHtml(item.show_name || item.task_name || '未命名应用')}</h3>
+              ${buildStateTagHtml(item.state)}
+              <span class="text-xs text-gray-400 truncate flex-shrink" title="${escapeHtml(taskName)}">${escapeHtml(taskName)}</span>
+            </div>
+            <p class="text-gray-600 text-xs mt-1 truncate" title="${escapeHtml(item.query || '无描述')}">${escapeHtml(item.query || '无描述')}</p>
+          </div>
+          <div class="dropdown relative flex-shrink-0">
+            <button class="dropbtn px-2 py-1 border rounded hover:bg-gray-100">⋮</button>
+            <div class="dropdown-content hidden absolute right-0 mt-1 w-32 bg-white border rounded shadow-md z-10">
+              <div class="add-pkg-item px-3 py-2 hover:bg-gray-100 cursor-pointer text-sm">添加到软件包</div>
+              <div class="copy-item px-3 py-2 hover:bg-gray-100 cursor-pointer text-sm">复制</div>
+              <div class="delete-item px-3 py-2 hover:bg-gray-100 cursor-pointer text-sm text-red-600">删除</div>
+            </div>
+          </div>
+        </div>
+        <div class="pkg-list flex items-center gap-2 mt-2 pt-2 border-t border-gray-100 overflow-x-auto whitespace-nowrap min-w-0">
+          ${packagesHtml || '<span class="text-xs text-gray-400">暂未加入任何软件包</span>'}
+        </div>
+      `;
+
+      // 卡片主体点击：新标签页打开
+      card.querySelector('.card-main').onclick = () => {
+        const url = withUid(`/agent/producer?task_name=${encodeURIComponent(taskName)}&show_name=${encodeURIComponent(showName)}`);
+        window.open(url, '_blank');
+      };
+
+      // 下拉菜单
+      const dropbtn = card.querySelector('.dropbtn');
+      const dropdownContent = card.querySelector('.dropdown-content');
+      dropbtn.onclick = (e) => {
+        e.stopPropagation();
+        document.querySelectorAll('.dropdown-content').forEach(el => {
+          if (el !== dropdownContent) el.classList.add('hidden');
+        });
+        dropdownContent.classList.toggle('hidden');
+      };
+
+      card.querySelector('.copy-item').onclick = (e) => {
+        e.stopPropagation();
+        if (confirm('确定复制该软件吗？')) {
+          operateTask('copy_app', taskName, '复制');
+        }
+        dropdownContent.classList.add('hidden');
+      };
+
+      card.querySelector('.delete-item').onclick = (e) => {
+        e.stopPropagation();
+        if (confirm('确定删除该软件吗？此操作不可恢复！')) {
+          operateTask('delete_app', taskName, '删除');
+        }
+        dropdownContent.classList.add('hidden');
+      };
+
+      // 软件包标签容器 & 下拉容器（供事件绑定/弹窗复用）
+      const pkgListContainer = card.querySelector('.pkg-list');
+      const dropdownWrapper = card.querySelector('.dropdown');
+
+      // 给单个软件包标签绑定事件：标签文字点击 + 删除叉点击
+      const bindTagEvents = (tag) => {
+        const pkgTaskName = tag.dataset.pkg;
+        const pkgShowName = tag.dataset.pkgShow || pkgTaskName;
+
+        // 标签文字点击
+        const labelEl = tag.querySelector('.pkg-tag-label');
+        if (labelEl) {
+          labelEl.onclick = (e) => {
+            e.stopPropagation();
+            console.log('点击软件包：', pkgTaskName);
+          };
+        }
+
+        // 删除叉点击：离开软件包
+        const removeBtn = tag.querySelector('.pkg-tag-remove');
+        if (removeBtn) {
+          removeBtn.onclick = async (e) => {
+            e.stopPropagation();
+            if (!confirm(`确定将该软件移出软件包「${pkgShowName}」吗？`)) return;
+            const ok = await leavePackage(taskName, pkgTaskName, pkgShowName);
+            if (ok) {
+              // 就地更新：移除标签 + 同步 packages 数组
+              tag.remove();
+              const idx = packages.findIndex(p => p.task_name === pkgTaskName);
+              if (idx > -1) packages.splice(idx, 1);
+              // 若已无软件包，恢复空提示文案
+              if (packages.length === 0) {
+                pkgListContainer.innerHTML = '<span class="text-xs text-gray-400">暂未加入任何软件包</span>';
+              }
+            }
+          };
+        }
+      };
+
+      // 软件包标签：绑定事件
+      card.querySelectorAll('.pkg-tag').forEach(bindTagEvents);
+
+      // "添加到软件包"菜单项：弹出搜索下拉框
+      const addPkgItem = card.querySelector('.add-pkg-item');
+
+      addPkgItem.onclick = (e) => {
+        e.stopPropagation();
+        // 关闭三点菜单
+        dropdownContent.classList.add('hidden');
+
+        // 已存在则切换关闭
+        const existing = card.querySelector('.add-pkg-popover');
+        if (existing) {
+          existing.remove();
+          return;
+        }
+        // 关闭其它卡片的弹窗
+        document.querySelectorAll('.add-pkg-popover').forEach(el => el.remove());
+
+        // 构造弹窗（挂在 dropdown 容器下方，右对齐三点按钮）
+        const popover = document.createElement('div');
+        popover.className = 'add-pkg-popover absolute right-0 z-20 mt-1 w-64 bg-white border border-gray-200 rounded-md shadow-lg';
+        popover.style.top = (dropdownWrapper.offsetTop + dropdownWrapper.offsetHeight + 2) + 'px';
+
+        popover.innerHTML = `
+          <div class="p-2 border-b border-gray-100">
+            <input type="text" class="pkg-search-input w-full px-2 py-1 text-sm border border-gray-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-500 focus:border-blue-500" placeholder="搜索软件包..." />
+          </div>
+          <div class="pkg-options max-h-48 overflow-y-auto py-1"></div>
+        `;
+        // 阻止点击弹窗本身冒泡导致关闭
+        popover.onclick = (ev) => ev.stopPropagation();
+
+        const optionsEl = popover.querySelector('.pkg-options');
+        const searchInput = popover.querySelector('.pkg-search-input');
+
+        // 渲染选项列表（根据关键字过滤）
+        const renderOptions = (keyword) => {
+          optionsEl.innerHTML = '';
+          const kw = (keyword || '').trim().toLowerCase();
+          const filtered = !kw
+            ? allPackages
+            : allPackages.filter(p => {
+                const name = (p.show_name || p.task_name || '').toLowerCase();
+                const tname = (p.task_name || '').toLowerCase();
+                return name.includes(kw) || tname.includes(kw);
+              });
+
+          if (!filtered.length) {
+            optionsEl.innerHTML = '<div class="px-3 py-2 text-sm text-gray-400">无匹配软件包</div>';
+            return;
+          }
+
+          filtered.forEach(pkg => {
+            const pkgTaskName = pkg.task_name || '';
+            const pkgShowName = pkg.show_name || pkg.task_name || '未命名软件包';
+            // 已加入过的禁用：基于 task_set_info 对象数组的 task_name 字段判重
+            const alreadyJoined = packages.some(p => p.task_name === pkgTaskName);
+
+            const opt = document.createElement('button');
+            opt.type = 'button';
+            opt.className = alreadyJoined
+              ? 'w-full text-left px-3 py-2 text-sm text-gray-400 cursor-not-allowed'
+              : 'w-full text-left px-3 py-2 text-sm text-gray-700 hover:bg-blue-50 hover:text-blue-600 cursor-pointer';
+            opt.textContent = alreadyJoined ? `${pkgShowName}（已加入）` : pkgShowName;
+            opt.disabled = alreadyJoined;
+
+            if (!alreadyJoined) {
+              opt.onclick = async (ev) => {
+                ev.stopPropagation();
+                const ok = await joinPackage(taskName, pkgTaskName, pkgShowName);
+                if (ok) {
+                  // 就地更新：在标签列表末尾追加新的软件包标签
+                  // 如果之前是空提示文案，先清空
+                  if (packages.length === 0) {
+                    pkgListContainer.innerHTML = '';
+                  }
+                  // 构造一个最小的 task_set_info 对象（show_chi_name 用搜索下拉里展示的名字）
+                  const newPkgItem = {
+                    task_name: pkgTaskName,
+                    show_chi_name: pkgShowName
+                  };
+                  packages.push(newPkgItem);
+
+                  // 用统一的 buildPkgTagHtml 生成 DOM
+                  const wrap = document.createElement('div');
+                  wrap.innerHTML = buildPkgTagHtml(newPkgItem);
+                  const tag = wrap.firstElementChild;
+                  bindTagEvents(tag);
+                  pkgListContainer.appendChild(tag);
+                  popover.remove();
+                }
+              };
+            }
+            optionsEl.appendChild(opt);
+          });
+        };
+
+        // 输入事件：实时过滤
+        searchInput.oninput = () => renderOptions(searchInput.value);
+
+        // 挂到 dropdown 容器内（已 relative），定位参考三点按钮
+        dropdownWrapper.appendChild(popover);
+        renderOptions('');
+        searchInput.focus();
+      };
+
+      return card;
+  };
+
+  // 拉取软件列表（支持按软件包筛选）
+  // fatherTaskName: 传入则只拉取该软件包下的软件；不传 / 空字符串则拉取全部
+  let currentFatherTaskName = ''; // 当前筛选状态，供 UI 提示用
+  const loadAppList = async (fatherTaskName) => {
+    currentFatherTaskName = fatherTaskName || '';
+    // 注意：target_type 含逗号，URLSearchParams 会编码成 %2C，故用字符串拼接
+    let queryStr = 'target_type=app,app_set&task_name=';
+    if (currentFatherTaskName) {
+      queryStr += `&father_task_name=${encodeURIComponent(currentFatherTaskName)}`;
+    }
+    // 清空旧搜索关键字，避免和筛选叠加误导用户
+    if (appSearchInput.value) appSearchInput.value = '';
+    statusEl.textContent = '加载中...';
+    statusEl.classList.remove('text-red-500');
+    listEl.innerHTML = '';
+    try {
+      const res = await fetch(withUid(`${API_BASE}/fun?${queryStr}`));
+      const data = await res.json();
+
+      if (data.code !== 0 || !data.data?.length) {
+        allApps = [];
+        statusEl.textContent = currentFatherTaskName ? '该软件包暂无软件' : '暂无软件数据';
+        return;
+      }
+
+      allApps = data.data;
+      renderAppList();
+    } catch (err) {
+      statusEl.textContent = '加载失败，请刷新重试';
+      statusEl.classList.add('text-red-500');
+      console.error('获取软件列表失败：', err);
+    }
+  };
+
+  // 初始加载
+  loadAppList();
+});
+</script>
